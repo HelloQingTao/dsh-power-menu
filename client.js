@@ -51,6 +51,12 @@ window.__ModuleLoader__.load({
         restarting: '正在重启…',
         shuttingDown: '正在关闭…',
         workingHint: '请稍候，页面会自动恢复。',
+        restartTimeout: '重启超时，服务可能尚未恢复，请稍后手动刷新页面。',
+        shutdownTimeout: '关闭超时，服务可能仍在运行。',
+        shutdownDone: '服务已关闭',
+        shutdownDoneHint: '服务已停止，现在可以关闭此页面。',
+        doneDismiss: '知道了',
+        reloadPage: '重新加载',
         failedPrefix: '操作失败：',
         retry: '重试',
         settingsTitle: '显示电源选项',
@@ -75,6 +81,12 @@ window.__ModuleLoader__.load({
         restarting: 'Restarting…',
         shuttingDown: 'Shutting down…',
         workingHint: 'Hold on — the page recovers automatically.',
+        restartTimeout: 'Restart timed out — the service may not be back yet. Reload the page in a moment.',
+        shutdownTimeout: 'Shut down timed out — the service may still be running.',
+        shutdownDone: 'Service stopped',
+        shutdownDoneHint: 'The service has stopped. You can close this page now.',
+        doneDismiss: 'Got it',
+        reloadPage: 'Reload',
         failedPrefix: 'Failed: ',
         retry: 'Retry',
         settingsTitle: 'Show power options',
@@ -117,6 +129,7 @@ window.__ModuleLoader__.load({
       showPowerButton: true,
       platform: 'web',
       capability: { restart: true, shutdown: true },
+      pid: undefined,
       loaded: false,
     };
     const subs = new Set();
@@ -188,6 +201,7 @@ window.__ModuleLoader__.load({
           showPowerButton: Boolean(data.config && data.config.showPowerButton),
           platform: data.platform || 'web',
           capability: data.capability || { restart: true, shutdown: true },
+          pid: typeof data.pid === 'number' ? data.pid : undefined,
           loaded: true,
         });
       } catch {
@@ -248,6 +262,9 @@ window.__ModuleLoader__.load({
 @keyframes dpm-spin{to{transform:rotate(360deg)}}
 .dpm-working-text{font-size:13px;line-height:18px;color:var(--dsw-alias-label-primary)}
 .dpm-working-hint{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))}
+.dpm-done{display:flex;align-items:flex-start;gap:9px;padding:12px 10px}
+.dpm-done-icon{width:16px;height:16px;flex:none;margin-top:1px;color:var(--dsw-alias-state-success-primary, #30a46c)}
+.dpm-done-icon svg{width:16px;height:16px;display:block}
 .dpm-error{padding:10px;font-size:12px;line-height:17px;color:var(--dsw-alias-state-error-primary, #e5484d);word-break:break-word}
 
 .dpm-overlay{position:fixed;inset:0;z-index:1200;display:flex;align-items:center;justify-content:center;
@@ -291,6 +308,8 @@ window.__ModuleLoader__.load({
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>';
     const ICON_REFRESH =
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
+    const ICON_CHECK =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
     function powerIconEl() {
       return h('span', { className: 'dpm-btn-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_POWER } });
@@ -411,10 +430,18 @@ window.__ModuleLoader__.load({
         if (e.target === overlay) closeModal();
       });
 
+      let pollTimer = null;
+      let pollAborted = false;
+
       modalState = {
         overlay,
         surface,
         cleanup() {
+          pollAborted = true;
+          if (pollTimer !== null) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
           document.removeEventListener('keydown', onKey, true);
           overlay.remove();
         },
@@ -439,28 +466,136 @@ window.__ModuleLoader__.load({
         if (primary) primary.focus();
       }
 
-      async function run() {
+      function showWorking() {
         body.replaceChildren(
           dom(
             'div',
             { class: 'dpm-working' },
             dom('span', { class: 'dpm-spinner', 'aria-hidden': 'true' }),
-            dom('div', null, dom('div', { class: 'dpm-working-text', text: t(action === 'restart' ? 'restarting' : 'shuttingDown') }), dom('div', { class: 'dpm-working-hint', text: t('workingHint') })),
+            dom('div', null, dom('div', { class: 'dpm-working-text', text: t(isRestart ? 'restarting' : 'shuttingDown') }), dom('div', { class: 'dpm-working-hint', text: t('workingHint') })),
           ),
         );
+      }
+
+      function showError(message) {
+        pollAborted = true;
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+        body.replaceChildren(dom('div', { class: 'dpm-error' }, t('failedPrefix') + message));
+        body.appendChild(
+          dom(
+            'div',
+            { style: 'display:flex;justify-content:flex-end;gap:8px;margin-top:10px' },
+            dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => closeModal() }, t('cancel')),
+            dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => renderConfirm() }, t('retry')),
+          ),
+        );
+      }
+
+      // Restart succeeded on the host (it is about to exit / already has). The
+      // page is still open and the SPA socket reconnects on its own, but the
+      // modal would show "restarting…" forever. Poll /state until the (new)
+      // service answers, then reload the page so the UI re-mounts fresh.
+      function watchRestart(beforePid) {
+        const startedAt = Date.now();
+        let sawDown = false;
+        const TIMEOUT = 60000;
+        const tick = async () => {
+          if (pollAborted) return;
+          let data = null;
+          try {
+            data = await API.getState();
+          } catch {
+            data = null;
+          }
+          if (pollAborted) return;
+          if (data !== null) {
+            // A different pid proves a genuinely new process is serving us; a
+            // real downtime window followed by success is the fallback when the
+            // host does not report a pid (older build).
+            const pidKnown = typeof beforePid === 'number' && typeof data.pid === 'number';
+            const pidChanged = pidKnown && data.pid !== beforePid;
+            if (sawDown || pidChanged) {
+              pollAborted = true;
+              window.location.reload();
+              return;
+            }
+            // Old host (no pid) + a restart so fast it never hit a failed poll:
+            // after long enough, assume the service is up and reload anyway.
+            if (!pidKnown && Date.now() - startedAt > 8000) {
+              pollAborted = true;
+              window.location.reload();
+              return;
+            }
+          } else {
+            sawDown = true;
+          }
+          if (Date.now() - startedAt > TIMEOUT) {
+            showError(t('restartTimeout'));
+            return;
+          }
+          pollTimer = setTimeout(tick, 450);
+        };
+        pollTimer = setTimeout(tick, 700);
+      }
+
+      // Shut down succeeded: the service is stopping / stopped and will NOT
+      // come back on its own, so settle into a terminal "stopped" state instead
+      // of spinning forever.
+      function watchShutdown() {
+        const startedAt = Date.now();
+        const TIMEOUT = 25000;
+        const tick = async () => {
+          if (pollAborted) return;
+          let ok = false;
+          try {
+            await API.getState();
+            ok = true;
+          } catch {
+            ok = false;
+          }
+          if (pollAborted) return;
+          if (!ok) {
+            body.replaceChildren(
+              dom(
+                'div',
+                { class: 'dpm-done' },
+                dom('span', { class: 'dpm-done-icon', 'aria-hidden': 'true', html: ICON_CHECK }),
+                dom('div', null, dom('div', { class: 'dpm-working-text', text: t('shutdownDone') }), dom('div', { class: 'dpm-working-hint', text: t('shutdownDoneHint') })),
+              ),
+            );
+            body.appendChild(
+              dom(
+                'div',
+                { style: 'display:flex;justify-content:flex-end;margin-top:6px;padding:0 10px 10px' },
+                dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => closeModal() }, t('doneDismiss')),
+              ),
+            );
+            pollAborted = true;
+            return;
+          }
+          if (Date.now() - startedAt > TIMEOUT) {
+            showError(t('shutdownTimeout'));
+            return;
+          }
+          pollTimer = setTimeout(tick, 450);
+        };
+        pollTimer = setTimeout(tick, 900);
+      }
+
+      async function run() {
+        showWorking();
+        const beforePid = state.pid;
         try {
           await API.postAction(action);
         } catch (e) {
-          body.replaceChildren(dom('div', { class: 'dpm-error' }, t('failedPrefix') + (e && e.message ? e.message : String(e))));
-          body.appendChild(
-            dom(
-              'div',
-              { style: 'display:flex;justify-content:flex-end;gap:8px;margin-top:10px' },
-              dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => closeModal() }, t('cancel')),
-              dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => renderConfirm() }, t('retry')),
-            ),
-          );
+          showError(e && e.message ? e.message : String(e));
+          return;
         }
+        if (isRestart) watchRestart(beforePid);
+        else watchShutdown();
       }
 
       renderConfirm();

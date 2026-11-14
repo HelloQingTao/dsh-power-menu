@@ -517,6 +517,9 @@ async function stateBody(store, controller) {
     platform: controller.platform,
     capability: controller.capability(),
     health: store.health(),
+    // Instance identity: lets the client tell a genuinely new process apart from
+    // the old one still finishing its graceful exit during a restart.
+    pid: process.pid,
   };
 }
 
