@@ -1,0 +1,73 @@
+# dsh-power-menu
+
+给 **DeepSeek Harness 设置面板** 加一个电源菜单：面板右上角出现一个「⏻ 电源」按钮，下拉提供 **重启** / **关闭**，点选后二次确认再执行；并在 **设置 → 通用** 里加一行开关，用来显示/隐藏这个按钮。
+
+在 **dsh web** 与 **dsh desktop** 上都能用（两者都加载 web-app bundle，都有 `webServer`，所以插件走同一套同源 `fetch` 通道）。
+
+---
+
+## 长什么样
+
+设置面板右上角这一行（`整理导航 | 打开配置文件 | ⏻ 电源 | ✕`），点「⏻ 电源」向下展开：
+
+- ⟳ **重启** — 二次确认 → 重新拉起当前服务
+- ⏻ **关闭** — 二次确认 → 停止当前服务
+
+设置 → 通用 里多一行：
+
+- **显示电源选项**（默认开）— 关掉后右上角电源按钮隐藏
+
+所有文案随宿主语言自动中/英切换。
+
+---
+
+## 安装
+
+```bash
+# 装进正在用的 profile（web 或 desktop）
+dsh plugin --profile web add dsh-power-menu
+# 或本地目录：
+dsh plugin --profile web add /path/to/dsh-power-menu
+```
+
+安装后**需要重启一次**该 dsh 实例（改的是 index.js / package.json 层，不是纯前端热更新）。web 实例通常由 systemd / pm2 托管，重启即生效。
+
+---
+
+## 工作原理（为什么需要这样）
+
+DSH 目前**没有**面向插件/渲染进程的「重启 / 关闭应用」官方 API（官方只有 Desktop 的 Electron 原生菜单里能退出/重启，且不开放给插件）。所以本插件自建：
+
+1. **传输**：host 半用 `ctx.webServer.register({ kind: 'prefix', path: '/api/dsh-power-menu' })` 注册一条 loopback HTTP 路由；client 半用相对 `fetch('/api/dsh-power-menu/*')` 访问。这套和已发版的 `dsh-settings-arranger` 完全一致，web/desktop 通用。
+2. **重启**：分两种下属环境自动判断——
+   - **有 systemd 单元托管**（cgroup 落在 `*.service` 或存在 `INVOCATION_ID`）：**只优雅退出**，交给 systemd 的 `Restart=` 自动拉起（自己再 spawn helper 会与 supervisor 抢，产生重复实例）。
+   - **无监督**（普通 `dsh web` 从终端启动，落在 `session-N.scope`）：spawn 一个 **detached** 的一次性 helper（`relaunch-helper.cjs`），它等旧进程退出、端口释放后用**完全相同的命令行**（`process.execPath` + `process.argv`）重新拉起。
+3. **关闭**：
+   - **有 systemd 单元**：`systemctl --user stop <unit>` 停掉该单元（systemd 会发 SIGTERM 让我们优雅退出）。
+   - **无监督**：只优雅退出。**注意**：若外部监督进程是 `Restart=always` 且没有可用的单元名，退出会被它拉回——插件无权覆盖不属于自己的 supervisor，这是设计边界。
+4. **Desktop（Electron）**：`process.execPath` 是应用二进制，helper 以 `ELECTRON_RUN_AS_NODE=1` 启动、relaunch 时再剥掉该标志以还原 GUI。此路径为**尽力而为**（作者机器无 dsh-desktop，未做真机验证）。
+
+---
+
+## 配置与安全
+
+- 配置存在 `$DSH_HOME/dsh-power-menu.json`（web 与 desktop **共享同一份**，一个开关值两端一致），原子写、权限 0600。
+- HTTP 路由**只接受本机 loopback** 请求（peer 地址 + Host 头双重校验，防 DNS rebinding），非本机一律 403。
+- 重启/关闭都带二次确认；接口先回 `202` 再执行，避免浏览器看到断连错误。
+
+---
+
+## 开发 / 测试
+
+```bash
+cd dsh-power-menu
+npm test        # host 单测 + 真实 loopback HTTP 集成 + client 模块加载冒烟
+```
+
+- `node --test test/host.test.js` — 配置存储、命令行重建、loopback 守卫、HTTP 处理器
+- `node test/integration-route.mjs` — 用真实 `apply()` + 真实 handler + 真实 ConfigStore 起一个 loopback HTTP 服务做读写
+- `node test/client-smoke.mjs` — 在 mock DOM 里加载 `client.js`，确认能注册两个槽位
+
+## License
+
+MIT
