@@ -3,8 +3,9 @@
 // Adds two things to the Settings dialog:
 //   1. a power button in the header action row (settings.action slot, right of
 //      "open config", just left of the ✕ close button), whose dropdown offers
-//      Restart / Shut down; the dropdown opens on hover (auto-expand) or click,
-//      and choosing an item opens a second-step confirmation modal dialog; and
+//      Refresh / Restart / Shut down; it opens on hover (auto-expand) or click,
+//      restart & shut down open a second-step confirmation modal while refresh
+//      reloads immediately; and
 //   2. a one-row on/off switch in the General section (settings.general.item)
 //      that shows or hides that power button.
 //
@@ -39,6 +40,8 @@ window.__ModuleLoader__.load({
         shutdown: '关闭',
         restartDesc: '重新启动当前服务',
         shutdownDesc: '停止当前服务',
+        refresh: '刷新页面',
+        refreshDesc: '重新加载当前页面',
         restartConfirmTitle: '确定重启？',
         restartConfirmDesc: '当前会话会短暂中断，服务重启后页面会自动重连。',
         shutdownConfirmTitle: '确定关闭？',
@@ -51,7 +54,7 @@ window.__ModuleLoader__.load({
         failedPrefix: '操作失败：',
         retry: '重试',
         settingsTitle: '显示电源选项',
-        settingsDesc: '在设置面板右上角显示「电源」按钮（重启 / 关闭）。',
+        settingsDesc: '在设置面板右上角显示「电源」按钮（刷新 / 重启 / 关闭）。',
         switchAria: '显示电源选项',
       },
       en: {
@@ -61,6 +64,8 @@ window.__ModuleLoader__.load({
         shutdown: 'Shut down',
         restartDesc: 'Restart the running service',
         shutdownDesc: 'Stop the running service',
+        refresh: 'Refresh page',
+        refreshDesc: 'Reload this page',
         restartConfirmTitle: 'Restart now?',
         restartConfirmDesc: 'This session drops briefly; the page reconnects once the service is back.',
         shutdownConfirmTitle: 'Shut down now?',
@@ -73,7 +78,7 @@ window.__ModuleLoader__.load({
         failedPrefix: 'Failed: ',
         retry: 'Retry',
         settingsTitle: 'Show power options',
-        settingsDesc: 'Show the “Power” button (restart / shut down) in the settings header.',
+        settingsDesc: 'Show the “Power” button (refresh / restart / shut down) in the settings header.',
         switchAria: 'Show power options',
       },
     };
@@ -284,6 +289,8 @@ window.__ModuleLoader__.load({
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></svg>';
     const ICON_RESTART =
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>';
+    const ICON_REFRESH =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
 
     function powerIconEl() {
       return h('span', { className: 'dpm-btn-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_POWER } });
@@ -362,6 +369,7 @@ window.__ModuleLoader__.load({
 
     function renderItems(list) {
       list.replaceChildren();
+      list.appendChild(buildItem({ iconHtml: ICON_REFRESH, label: t('refresh'), sub: t('refreshDesc'), onClick: () => { closeMenu(); window.location.reload(); } }));
       list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: t('restartDesc'), onClick: () => openConfirmModal('restart') }));
       list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: t('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
     }
