@@ -3,7 +3,8 @@
 // Adds two things to the Settings dialog:
 //   1. a power button in the header action row (settings.action slot, right of
 //      "open config", just left of the ✕ close button), whose dropdown offers
-//      Restart / Shut down with an inline confirm; and
+//      Restart / Shut down; the dropdown opens on hover (auto-expand) or click,
+//      and choosing an item opens a second-step confirmation modal dialog; and
 //   2. a one-row on/off switch in the General section (settings.general.item)
 //      that shows or hides that power button.
 //
@@ -244,6 +245,17 @@ window.__ModuleLoader__.load({
 .dpm-working-hint{font-size:11px;line-height:15px;color:var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary))}
 .dpm-error{padding:10px;font-size:12px;line-height:17px;color:var(--dsw-alias-state-error-primary, #e5484d);word-break:break-word}
 
+.dpm-overlay{position:fixed;inset:0;z-index:1200;display:flex;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.35);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px);animation:dpm-fade .12s ease-out}
+.dpm-modal{position:relative;width:min(380px, calc(100vw - 48px));isolation:isolate;overflow:hidden;
+  border-radius:var(--dsw-radius-lg, 16px);box-shadow:var(--dsw-elevation-prominent, 0 12px 32px rgba(0,0,0,.4));
+  --dsw-elevation-stroke-color:var(--dsw-alias-border-l3);animation:dpm-pop .14s ease-out}
+.dpm-modal-body{position:relative}
+.dpm-modal-confirm{padding:18px 18px 14px;display:flex;flex-direction:column;gap:10px}
+.dpm-modal-confirm .dpm-confirm-actions{margin-top:6px}
+@keyframes dpm-fade{from{opacity:0}to{opacity:1}}
+@keyframes dpm-pop{from{opacity:0;transform:translateY(6px) scale(.98)}to{opacity:1;transform:none}}
+
 .dpm-row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:4px 0}
 .dpm-row-text{display:flex;flex-direction:column;gap:2px;min-width:0}
 .dpm-row-title{font-size:13px;line-height:18px;color:var(--dsw-alias-label-primary)}
@@ -309,6 +321,36 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Hover auto-expand: open on pointing at the button, close after the pointer
+    // leaves both the button and the menu (a short delay forms a safe area).
+    let hoverOpenTimer = null;
+    let hoverCloseTimer = null;
+    function cancelHoverClose() {
+      if (hoverCloseTimer) {
+        clearTimeout(hoverCloseTimer);
+        hoverCloseTimer = null;
+      }
+    }
+    function scheduleHoverOpen(anchor) {
+      cancelHoverClose();
+      if (hoverOpenTimer) clearTimeout(hoverOpenTimer);
+      hoverOpenTimer = setTimeout(() => {
+        hoverOpenTimer = null;
+        if (!menuState && anchor && anchor.isConnected) openMenu(anchor);
+      }, 120);
+    }
+    function scheduleHoverClose() {
+      if (hoverOpenTimer) {
+        clearTimeout(hoverOpenTimer);
+        hoverOpenTimer = null;
+      }
+      cancelHoverClose();
+      hoverCloseTimer = setTimeout(() => {
+        hoverCloseTimer = null;
+        closeMenu();
+      }, 200);
+    }
+
     function buildItem({ iconHtml, label, sub, danger, onClick }) {
       return dom(
         'button',
@@ -320,47 +362,100 @@ window.__ModuleLoader__.load({
 
     function renderItems(list) {
       list.replaceChildren();
-      list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: t('restartDesc'), onClick: () => renderConfirm(list, 'restart') }));
-      list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: t('shutdownDesc'), danger: true, onClick: () => renderConfirm(list, 'shutdown') }));
+      list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: t('restartDesc'), onClick: () => openConfirmModal('restart') }));
+      list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: t('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
     }
 
-    function renderConfirm(list, action) {
-      list.replaceChildren();
+    // Second-step confirmation: a centered modal dialog portaled to <body>.
+    let modalState = null;
+
+    function closeModal() {
+      if (!modalState) return;
+      const s = modalState;
+      modalState = null;
+      s.cleanup();
+    }
+
+    function openConfirmModal(action) {
+      closeMenu();
+      closeModal();
+      injectCss();
       const isRestart = action === 'restart';
-      list.appendChild(
-        dom(
-          'div',
-          { class: 'dpm-confirm' },
-          dom('div', { class: 'dpm-confirm-title', text: t(isRestart ? 'restartConfirmTitle' : 'shutdownConfirmTitle') }),
-          dom('div', { class: 'dpm-confirm-desc', text: t(isRestart ? 'restartConfirmDesc' : 'shutdownConfirmDesc') }),
+      const overlay = dom('div', { class: 'dpm-overlay' });
+      const surface = dom(
+        'div',
+        { class: 'dpm-modal', role: 'alertdialog', 'aria-modal': 'true', 'aria-label': t(isRestart ? 'restartConfirmTitle' : 'shutdownConfirmTitle') },
+        dom('div', { class: 'dpm-menu-material', 'aria-hidden': 'true' }),
+        dom('div', { class: 'dpm-modal-body' }),
+      );
+      const body = surface.querySelector('.dpm-modal-body');
+      overlay.appendChild(surface);
+      document.body.appendChild(overlay);
+
+      const onKey = e => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          closeModal();
+        }
+      };
+      document.addEventListener('keydown', onKey, true);
+      overlay.addEventListener('pointerdown', e => {
+        if (e.target === overlay) closeModal();
+      });
+
+      modalState = {
+        overlay,
+        surface,
+        cleanup() {
+          document.removeEventListener('keydown', onKey, true);
+          overlay.remove();
+        },
+      };
+
+      function renderConfirm() {
+        body.replaceChildren(
           dom(
             'div',
-            { class: 'dpm-confirm-actions' },
-            dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => renderItems(list) }, t('cancel')),
-            dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => runAction(list, action) }, t(isRestart ? 'restart' : 'shutdown')),
+            { class: 'dpm-modal-confirm' },
+            dom('div', { class: 'dpm-confirm-title', text: t(isRestart ? 'restartConfirmTitle' : 'shutdownConfirmTitle') }),
+            dom('div', { class: 'dpm-confirm-desc', text: t(isRestart ? 'restartConfirmDesc' : 'shutdownConfirmDesc') }),
+            dom(
+              'div',
+              { class: 'dpm-confirm-actions' },
+              dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => closeModal() }, t('cancel')),
+              dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => run() }, t(isRestart ? 'restart' : 'shutdown')),
+            ),
           ),
-        ),
-      );
-    }
-
-    async function runAction(list, action) {
-      list.replaceChildren();
-      list.appendChild(
-        dom(
-          'div',
-          { class: 'dpm-working' },
-          dom('span', { class: 'dpm-spinner', 'aria-hidden': 'true' }),
-          dom('div', null, dom('div', { class: 'dpm-working-text', text: t(action === 'restart' ? 'restarting' : 'shuttingDown') }), dom('div', { class: 'dpm-working-hint', text: t('workingHint') })),
-        ),
-      );
-      try {
-        await API.postAction(action);
-      } catch (e) {
-        list.replaceChildren();
-        const wrap = dom('div', { class: 'dpm-error' }, t('failedPrefix') + (e && e.message ? e.message : String(e)));
-        wrap.appendChild(dom('div', { style: 'margin-top:8px' }, dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => renderConfirm(list, action) }, t('retry'))));
-        list.appendChild(wrap);
+        );
+        const primary = body.querySelector('.dpm-cbtn[data-primary="1"]');
+        if (primary) primary.focus();
       }
+
+      async function run() {
+        body.replaceChildren(
+          dom(
+            'div',
+            { class: 'dpm-working' },
+            dom('span', { class: 'dpm-spinner', 'aria-hidden': 'true' }),
+            dom('div', null, dom('div', { class: 'dpm-working-text', text: t(action === 'restart' ? 'restarting' : 'shuttingDown') }), dom('div', { class: 'dpm-working-hint', text: t('workingHint') })),
+          ),
+        );
+        try {
+          await API.postAction(action);
+        } catch (e) {
+          body.replaceChildren(dom('div', { class: 'dpm-error' }, t('failedPrefix') + (e && e.message ? e.message : String(e))));
+          body.appendChild(
+            dom(
+              'div',
+              { style: 'display:flex;justify-content:flex-end;gap:8px;margin-top:10px' },
+              dom('button', { type: 'button', class: 'dpm-cbtn', onClick: () => closeModal() }, t('cancel')),
+              dom('button', { type: 'button', class: 'dpm-cbtn', 'data-primary': '1', onClick: () => renderConfirm() }, t('retry')),
+            ),
+          );
+        }
+      }
+
+      renderConfirm();
     }
 
     function openMenu(anchor) {
@@ -378,6 +473,8 @@ window.__ModuleLoader__.load({
       );
       el.dataset.open = '1';
       document.body.appendChild(el);
+      el.addEventListener('mouseenter', () => cancelHoverClose());
+      el.addEventListener('mouseleave', () => scheduleHoverClose());
       const list = el.querySelector('.dpm-list');
       renderItems(list);
 
@@ -430,7 +527,14 @@ window.__ModuleLoader__.load({
           'aria-expanded': 'false',
           'aria-label': t('menuAria'),
           title: t('menuAria'),
-          onClick: () => btnRef.current && openMenu(btnRef.current),
+          onClick: () => {
+            if (!btnRef.current) return;
+            if (menuState && menuState.anchor === btnRef.current) return;
+            openMenu(btnRef.current);
+          },
+          onMouseEnter: () => btnRef.current && scheduleHoverOpen(btnRef.current),
+          onMouseLeave: () => scheduleHoverClose(),
+          onFocus: () => btnRef.current && scheduleHoverOpen(btnRef.current),
         },
         powerIconEl(),
         t('button'),
