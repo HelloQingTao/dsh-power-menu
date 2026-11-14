@@ -25,7 +25,7 @@
 
 import { readFileSync } from 'node:fs';
 import { access, constants as fsConstants, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -105,13 +105,29 @@ export function classifySupervisor(input = {}) {
   const unitMatch = cgroupText.match(/\/([^/\n]+\.service)\s*$/m);
   const unit = unitMatch ? unitMatch[1] : undefined;
   const underSystemd = typeof input.invocationId === 'string' && input.invocationId !== '';
-  // A `.service` cgroup segment or systemd's INVOCATION_ID both imply a unit is
-  // managing us. Plain shell-launched processes live in `...session-N.scope`,
-  // which never matches, so they fall through to 'none'.
-  if (unit !== undefined || underSystemd) {
-    return unit !== undefined ? { kind: 'systemd', unit } : { kind: 'systemd' };
+  // A `.service` cgroup segment is the only thing that names a unit we can query
+  // and `systemctl stop`. INVOCATION_ID is inherited by every descendant, so on
+  // its own it does NOT prove this process is the unit main process — a child
+  // spawned from a DSH session carries it too. Treat "INVOCATION_ID but no unit"
+  // as unsupervised (helper fallback), never as a systemd restart we can trust.
+  if (unit === undefined) {
+    return underSystemd ? { kind: 'none', reason: 'no-unit' } : { kind: 'none' };
   }
-  return { kind: 'none' };
+  // When the caller can read the unit's MainPID, only "this process IS the unit
+  // main process" proves that our exit is followed by a systemd restart. A false
+  // "systemd" is dangerous (exiting a non-main child strands the service), so
+  // any doubt downgrades to 'none' and the caller falls back to the helper.
+  const hasMainPidFact = input.mainPid !== undefined;
+  if (unit !== undefined && hasMainPidFact) {
+    const selfPid = typeof input.selfPid === 'number' ? input.selfPid : undefined;
+    if (input.mainPid === null) {
+      return { kind: 'none', unit, reason: 'main-pid-unknown' };
+    }
+    if (typeof input.mainPid !== 'number' || selfPid === undefined || input.mainPid !== selfPid) {
+      return { kind: 'none', unit, reason: 'not-main-process' };
+    }
+  }
+  return unit !== undefined ? { kind: 'systemd', unit } : { kind: 'systemd' };
 }
 
 function readSelfCgroup() {
@@ -122,12 +138,39 @@ function readSelfCgroup() {
   }
 }
 
+/**
+ * Read the MainPID of a systemd user unit. Returns null when it cannot be read,
+ * which the classifier treats as "not proven to be the main process".
+ */
+function readUnitMainPid(unit) {
+  try {
+    const out = execFileSync('systemctl', ['--user', 'show', unit, '--property', 'MainPID', '--value'], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const value = Number.parseInt(String(out).trim(), 10);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Detect the process supervisor for this run (systemd unit, or none). */
 export function detectSupervisor(proc = process) {
-  return classifySupervisor({
-    invocationId: proc.env ? proc.env.INVOCATION_ID : undefined,
-    cgroupText: readSelfCgroup(),
-  });
+  const cgroupText = readSelfCgroup();
+  const invocationId = proc.env ? proc.env.INVOCATION_ID : undefined;
+  const base = classifySupervisor({ invocationId, cgroupText });
+  // A unit was found: only trust "systemd" if this process really is its MainPID.
+  if (base.kind === 'systemd' && base.unit) {
+    return classifySupervisor({
+      invocationId,
+      cgroupText,
+      mainPid: readUnitMainPid(base.unit),
+      selfPid: typeof proc.pid === 'number' ? proc.pid : process.pid,
+    });
+  }
+  return base;
 }
 
 // ---------------------------------------------------------------------------
@@ -319,55 +362,84 @@ export function createPowerController(ctx) {
       }
     },
 
-    /** Spawn the detached helper that relaunches us once we exit. */
-    spawnRelaunch() {
+    /**
+     * Spawn the detached helper that relaunches us once we exit.
+     *
+     * This NEVER claims success from a bare spawn() call: a failed spawn arrives
+     * asynchronously as an 'error' event, so a try/catch would miss it and the
+     * caller would exit with nothing left to bring the host back. We resolve only
+     * on the real 'spawn' event. The helper must also ship on disk first.
+     * @returns {Promise<{ok: true} | {ok: false, error: string}>}
+     */
+    async spawnRelaunch() {
+      if (!(await helperExists())) {
+        return { ok: false, error: 'relaunch helper is missing on disk' };
+      }
       const payload = JSON.stringify({ oldPid: process.pid, ...buildRelaunch() });
       const env = { ...process.env };
       if (isDesktop()) env.ELECTRON_RUN_AS_NODE = '1';
-      try {
-        const helper = spawn(process.execPath, [HELPER_PATH, payload], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-          env,
+      return await new Promise(resolvePromise => {
+        let settled = false;
+        const settle = value => {
+          if (settled) return;
+          settled = true;
+          resolvePromise(value);
+        };
+        let child;
+        try {
+          child = spawn(process.execPath, [HELPER_PATH, payload], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+            env,
+          });
+        } catch (e) {
+          settle({ ok: false, error: describe(e) });
+          return;
+        }
+        child.once('error', e => settle({ ok: false, error: describe(e) }));
+        child.once('spawn', () => {
+          child.unref();
+          settle({ ok: true });
         });
-        helper.unref();
-        return true;
-      } catch (e) {
-        console.error('[dsh-power-menu] failed to spawn relaunch helper:', describe(e));
-        return false;
-      }
+      });
     },
 
     async restart() {
-      if (isDesktop()) {
-        // Electron: a detached helper re-launches the app binary once we exit.
-        this.spawnRelaunch();
-      } else if (supervisor.kind === 'systemd') {
-        // A systemd unit with Restart= will bring us back on its own — do NOT
-        // self-relaunch, or we race the supervisor and spawn a duplicate.
-      } else {
-        // No supervisor: we must relaunch ourselves.
-        this.spawnRelaunch();
+      if (supervisor.kind === 'systemd') {
+        // A systemd unit (and this process is its MainPID) will bring us back on
+        // its own via Restart= — do NOT self-relaunch, or we race the supervisor
+        // and spawn a duplicate instance.
+        void this.gracefulExit(0);
+        return { ok: true, action: 'restart', via: 'systemd' };
+      }
+      // Desktop (Electron) or an unsupervised process: we must relaunch ourselves.
+      // If the helper cannot start we keep the host alive and report the failure.
+      const spawned = await this.spawnRelaunch();
+      if (!spawned.ok) {
+        console.error('[dsh-power-menu] restart aborted, host kept alive:', spawned.error);
+        return { ok: false, action: 'restart', error: spawned.error };
       }
       void this.gracefulExit(0);
-      return { ok: true, action: 'restart' };
+      return { ok: true, action: 'restart', via: isDesktop() ? 'desktop-helper' : 'helper' };
     },
 
     async shutdown() {
-      if (supervisor.kind === 'systemd' && supervisor.unit) {
-        // Ask systemd to stop the unit (this also sends us SIGTERM to shut down
-        // gracefully). A leave-alone fallback exits if systemd does not act.
-        const ok = runDetached('systemctl', ['--user', 'stop', supervisor.unit]);
+      // If we know the unit (even without proving we are its MainPID), let systemd
+      // stop the whole unit — that is a real shutdown, not an exit that Restart=
+      // turns back into a restart.
+      const unit = supervisor.unit;
+      if (unit) {
+        const ok = runDetached('systemctl', ['--user', 'stop', unit]);
         if (ok) {
           setTimeout(() => process.exit(0), 2000);
-          return { ok: true, action: 'shutdown' };
+          return { ok: true, action: 'shutdown', via: 'systemd' };
         }
       }
       // No supervisor (or systemctl unavailable): just exit. NOTE: a supervisor
       // with Restart=always may turn this back into a restart — documented.
       void this.gracefulExit(0);
-      return { ok: true, action: 'shutdown' };
+      return { ok: true, action: 'shutdown', via: 'exit' };
     },
   };
 }
@@ -525,15 +597,27 @@ export function createApiHandler(store, controller) {
       fail(res, 400, 'action must be "restart" or "shutdown"');
       return;
     }
-    // Answer first so the browser sees the acknowledgement before we go down.
-    respondJson(res, 202, { ok: true, action, platform: controller.platform });
+    // Execute BEFORE answering. A refused action (e.g. the helper failed to spawn
+    // and the host stays alive) must be reported honestly, not hidden behind a
+    // blind 202. On success the graceful exit is already queued, so the 202 still
+    // reaches the browser before the process goes down.
+    let result;
     try {
-      if (action === 'restart') await controller.restart();
-      else await controller.shutdown();
+      result = action === 'restart' ? await controller.restart() : await controller.shutdown();
     } catch (e) {
-      // Too late to change the response; log for the host console.
-      console.error('[dsh-power-menu] power action failed:', describe(e));
+      respondJson(res, 500, { ok: false, action, error: describe(e) });
+      return;
     }
+    if (result && result.ok === false) {
+      respondJson(res, 502, { ok: false, action, error: result.error || 'power action failed' });
+      return;
+    }
+    respondJson(res, 202, {
+      ok: true,
+      action,
+      platform: controller.platform,
+      ...(result && result.via ? { via: result.via } : {}),
+    });
   };
 }
 

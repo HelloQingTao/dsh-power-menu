@@ -233,8 +233,71 @@ test('classifySupervisor: plain shell -> none, systemd unit -> systemd', () => {
     classifySupervisor({ cgroupText: '0::/user.slice/user-501.slice/user@501.service/app.slice/dsh-web.service' }),
     { kind: 'systemd', unit: 'dsh-web.service' },
   );
-  // INVOCATION_ID alone still means systemd
-  assert.deepEqual(classifySupervisor({ invocationId: 'abc123', cgroupText: '' }), { kind: 'systemd' });
+  // INVOCATION_ID is inherited by descendants and names no unit -> not trusted.
+  assert.deepEqual(classifySupervisor({ invocationId: 'abc123', cgroupText: '' }), {
+    kind: 'none',
+    reason: 'no-unit',
+  });
   // no signals at all
   assert.deepEqual(classifySupervisor({}), { kind: 'none' });
+});
+
+test('classifySupervisor: a unit is only trusted when this process IS its MainPID', () => {
+  const cg = '0::/user.slice/user-501.slice/user@501.service/app.slice/dsh-web.service';
+  // MainPID matches self -> real systemd supervision, exit-only is safe.
+  assert.deepEqual(
+    classifySupervisor({ cgroupText: cg, mainPid: 501, selfPid: 501 }),
+    { kind: 'systemd', unit: 'dsh-web.service' },
+  );
+  // Unit found but we are NOT its main process -> downgrade to helper fallback.
+  assert.deepEqual(
+    classifySupervisor({ cgroupText: cg, mainPid: 999, selfPid: 501 }),
+    { kind: 'none', unit: 'dsh-web.service', reason: 'not-main-process' },
+  );
+  // MainPID unreadable -> uncertainty resolves to 'none' (never strand the service).
+  assert.deepEqual(
+    classifySupervisor({ cgroupText: cg, mainPid: null, selfPid: 501 }),
+    { kind: 'none', unit: 'dsh-web.service', reason: 'main-pid-unknown' },
+  );
+});
+
+test('handler: POST /action returns 502 when the controller refuses (host kept alive)', async () => {
+  const controller = {
+    platform: 'web',
+    capability() {
+      return { restart: true, shutdown: true, mode: 'process' };
+    },
+    async restart() {
+      return { ok: false, action: 'restart', error: 'relaunch helper is missing on disk' };
+    },
+    async shutdown() {
+      return { ok: true, action: 'shutdown' };
+    },
+  };
+  const handle = createApiHandler(fakeStore(), controller);
+  const res = mockRes();
+  await handle(mockReq({ method: 'POST', url: API_PREFIX + '/action', body: JSON.stringify({ action: 'restart' }) }), res);
+  assert.equal(res._out.status, 502);
+  assert.equal(jsonBody(res._out).ok, false);
+  assert.equal(jsonBody(res._out).error, 'relaunch helper is missing on disk');
+});
+
+test('handler: POST /action success 202 carries the chosen route', async () => {
+  const controller = {
+    platform: 'web',
+    capability() {
+      return { restart: true, shutdown: true, mode: 'process' };
+    },
+    async restart() {
+      return { ok: true, action: 'restart', via: 'systemd' };
+    },
+    async shutdown() {
+      return { ok: true, action: 'shutdown' };
+    },
+  };
+  const handle = createApiHandler(fakeStore(), controller);
+  const res = mockRes();
+  await handle(mockReq({ method: 'POST', url: API_PREFIX + '/action', body: JSON.stringify({ action: 'restart' }) }), res);
+  assert.equal(res._out.status, 202);
+  assert.equal(jsonBody(res._out).via, 'systemd');
 });

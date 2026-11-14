@@ -40,10 +40,10 @@ DSH 目前**没有**面向插件/渲染进程的「重启 / 关闭应用」官�
 
 1. **传输**：host 半用 `ctx.webServer.register({ kind: 'prefix', path: '/api/dsh-power-menu' })` 注册一条 loopback HTTP 路由；client 半用相对 `fetch('/api/dsh-power-menu/*')` 访问。这套和已发版的 `dsh-settings-arranger` 完全一致，web/desktop 通用。
 2. **重启**：分两种下属环境自动判断——
-   - **有 systemd 单元托管**（cgroup 落在 `*.service` 或存在 `INVOCATION_ID`）：**只优雅退出**，交给 systemd 的 `Restart=` 自动拉起（自己再 spawn helper 会与 supervisor 抢，产生重复实例）。
-   - **无监督**（普通 `dsh web` 从终端启动，落在 `session-N.scope`）：spawn 一个 **detached** 的一次性 helper（`relaunch-helper.cjs`），它等旧进程退出、端口释放后用**完全相同的命令行**（`process.execPath` + `process.argv`）重新拉起。
+   - **确认由 systemd 单元托管**：cgroup 落在 `*.service`，**且**本进程 PID 正是该单元的 `MainPID`（用 `systemctl --user show <unit> -p MainPID` 复核）。只有这两条都成立，才**只优雅退出**、交给 `Restart=` 拉起（自己再 spawn helper 会与 supervisor 抢，产生重复实例）。任何不确定（读不到单元名，或本进程不是 MainPID）都**降级为下面的 helper 方案**——`INVOCATION_ID` 会被子进程继承、不能单独证明自己是主进程，故不采信。
+   - **无监督 / 无法确认**（普通 `dsh web` 从终端启动，落在 `session-N.scope`）：spawn 一个 **detached** 的一次性 helper（`relaunch-helper.cjs`），它等旧进程退出、端口释放后用**完全相同的命令行**（`process.execPath` + `process.argv`）重新拉起。helper 启动前先校验文件是否真的在盘上，并监听真实的 `spawn` 事件——**拉起失败时保持宿主存活并把错误回给前端**，绝不「以为重启了其实什么都没起」。
 3. **关闭**：
-   - **有 systemd 单元**：`systemctl --user stop <unit>` 停掉该单元（systemd 会发 SIGTERM 让我们优雅退出）。
+   - **有可用单元名**（哪怕未能证明自己是 MainPID）：`systemctl --user stop <unit>` 停掉整个单元（systemd 会发 SIGTERM 让我们优雅退出），避免 `Restart=` 把「关闭」变回「重启」。
    - **无监督**：只优雅退出。**注意**：若外部监督进程是 `Restart=always` 且没有可用的单元名，退出会被它拉回——插件无权覆盖不属于自己的 supervisor，这是设计边界。
 4. **Desktop（Electron）**：`process.execPath` 是应用二进制，helper 以 `ELECTRON_RUN_AS_NODE=1` 启动、relaunch 时再剥掉该标志以还原 GUI。此路径为**尽力而为**（作者机器无 dsh-desktop，未做真机验证）。
 
@@ -53,7 +53,7 @@ DSH 目前**没有**面向插件/渲染进程的「重启 / 关闭应用」官�
 
 - 配置存在 `$DSH_HOME/dsh-power-menu.json`（web 与 desktop **共享同一份**，一个开关值两端一致），原子写、权限 0600。
 - HTTP 路由**只接受本机 loopback** 请求（peer 地址 + Host 头双重校验，防 DNS rebinding），非本机一律 403。
-- 重启/关闭都带二次确认；接口先回 `202` 再执行，避免浏览器看到断连错误。
+- 重启/关闭都带二次确认；接口**先执行再应答**：成功回 `202`（带 `via` 说明走 systemd 还是 helper），执行被拒绝（如 helper 拉起失败）回 `502` 且宿主保活，前端展示错误。
 
 ---
 
