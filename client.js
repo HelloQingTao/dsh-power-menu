@@ -722,12 +722,72 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         void refreshState();
-        ctx.slots.inject('settings.action', () =>
+        const disposeAction = ctx.slots.inject('settings.action', () =>
           ctx.slots.register({ name: 'settings.action', id: 'dsh-power-menu', order: 1 }, PowerActionButton),
         );
-        ctx.slots.inject('settings.general.item', () =>
-          ctx.slots.register({ name: 'settings.general.item', id: 'dsh-power-menu-toggle', order: 5 }, PowerToggleRow),
-        );
+
+        // The on/off row used to live permanently in General. It now follows
+        // cockpit: while cockpit is present the switch is collected into
+        // Cockpit → enhanced plugins (value in cockpit's profile), so the
+        // General row is removed. When cockpit is stopped/uninstalled the fiber
+        // cleanup restores the General row (value in this plugin's own config).
+        // Only one source is active at a time — no localStorage/profile mirror.
+        let disposeGeneralRow;
+        const mountGeneralRow = () => {
+          if (disposeGeneralRow) return;
+          disposeGeneralRow = ctx.slots.inject('settings.general.item', () =>
+            ctx.slots.register({ name: 'settings.general.item', id: 'dsh-power-menu-toggle', order: 5 }, PowerToggleRow),
+          );
+        };
+        const unmountGeneralRow = () => {
+          if (disposeGeneralRow) {
+            try { disposeGeneralRow(); } catch { /* already retired */ }
+            disposeGeneralRow = undefined;
+          }
+        };
+        mountGeneralRow();
+
+        const readFromProfile = (ext) => {
+          const value = ext.get('dsh-power-menu', 'showPowerButton', true);
+          if (typeof value === 'boolean') setState({ showPowerButton: value });
+        };
+        let tornDown = false;
+        let disposeExtFiber;
+        try {
+          const extFiber = ctx.inject?.(['cockpitExtensions'], (scope) => {
+            let ext;
+            try { ext = scope.get('cockpitExtensions'); } catch { return; }
+            if (!ext) return;
+            const disposeDescriptor = ext.register({
+              id: 'dsh-power-menu',
+              title: { zh: '电源', en: 'Power' },
+              order: 25,
+              items: [{
+                key: 'showPowerButton',
+                type: 'switch',
+                default: true,
+                title: { zh: DICT.zh.settingsTitle, en: DICT.en.settingsTitle },
+                description: { zh: DICT.zh.settingsDesc, en: DICT.en.settingsDesc },
+              }],
+            });
+            readFromProfile(ext);
+            const disposeSub = ext.subscribe(() => readFromProfile(ext));
+            unmountGeneralRow();
+            return () => {
+              disposeDescriptor?.();
+              disposeSub?.();
+              if (!tornDown) { mountGeneralRow(); void refreshState(); }
+            };
+          });
+          disposeExtFiber = () => { if (typeof extFiber?.dispose === 'function') extFiber.dispose(); };
+        } catch { /* a host without cockpitExtensions keeps the General row */ }
+
+        return () => {
+          tornDown = true;
+          disposeExtFiber?.();
+          unmountGeneralRow();
+          if (typeof disposeAction === 'function') disposeAction();
+        };
       },
     };
   },

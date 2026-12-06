@@ -15,7 +15,8 @@
     "relaunch-helper.cjs",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "docs"
   ],
   "license": "MIT",
   "keywords": [
@@ -27,6 +28,10 @@
     "shutdown",
     "settings"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HelloQingTao/dsh-power-menu.git"
+  },
   "publishConfig": {
     "access": "public"
   },
