@@ -73,4 +73,4 @@ npm test        # host 单测 + 真实 loopback HTTP 集成 + client 模块加�
 
 ## License
 
-MIT
+MIT + Commons Clause
