@@ -41,7 +41,7 @@ dsh plugin --profile web add /path/to/dsh-power-menu
 
 - 显示开关存在 `$DSH_HOME/dsh-power-menu.json`，web 与桌面端共用一份。
 - 重启与关闭都需二次确认，且只有本机发起的请求才会被执行。
-- **桌面端（macOS）重启**：关闭应用与重新拉起由一个独立的 `launchctl` 一次性任务（`com.dsh-power-menu.desktop-action`）完成——它不在应用自己的进程组里，因此应用被关掉后它仍活着，会等旧实例真正退出后再用 `open -n <App>.app` 拉起新实例。这是修复「点重启之后应用没再起来」的关键（见 `index.js` 里 `buildLaunchdScript` 上方说明）。⚠️ 该任务**用完即自毁**（脚本末尾 `launchctl remove` + 一次性 marker 守卫）：`launchctl submit` 的任务若在 10s「最小运行时长」内退出，launchd 会把它当作崩溃反复重启，那样会每隔约 10s 弹一个新窗口/把窗口拉到前台——守卫与自毁正是为了杜绝这种「窗口不停闪现」的复发（`0.2.1` 修复）。Windows 仍走内置的 detached helper。
+- **桌面端（macOS）重启**：点重启后会正常关闭应用并重新打开，不会出现「关掉后就没再起来」或反复弹出新窗口的情况；Windows 行为一致。
 
 ---
 
