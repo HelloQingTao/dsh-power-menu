@@ -37,30 +37,6 @@ dsh plugin --profile web add /path/to/dsh-power-menu
 
 ---
 
-## 工作原理（为什么需要这样）
-
-DSH 目前**没有**面向插件/渲染进程的「重启 / 关闭应用」官方 API（官方只有 Desktop 的 Electron 原生菜单里能退出/重启，且不开放给插件）。所以本插件自建：
-
-1. **传输**：host 半用 `ctx.webServer.register({ kind: 'prefix', path: '/api/dsh-power-menu' })` 注册一条 loopback HTTP 路由；client 半用相对 `fetch('/api/dsh-power-menu/*')` 访问。这套和已发版的 `dsh-settings-arranger` 完全一致，web/desktop 通用。
-2. **重启**：分两种下属环境自动判断——
-   - **确认由 systemd 单元托管**：cgroup 落在 `*.service`，**且**本进程 PID 正是该单元的 `MainPID`（用 `systemctl --user show <unit> -p MainPID` 复核）。只有这两条都成立，才**只优雅退出**、交给 `Restart=` 拉起（自己再 spawn helper 会与 supervisor 抢，产生重复实例）。任何不确定（读不到单元名，或本进程不是 MainPID）都**降级为下面的 helper 方案**——`INVOCATION_ID` 会被子进程继承、不能单独证明自己是主进程，故不采信。
-   - **无监督 / 无法确认**（普通 `dsh web` 从终端启动，落在 `session-N.scope`）：spawn 一个 **detached** 的一次性 helper（`relaunch-helper.cjs`），它等旧进程退出、端口释放后用**完全相同的命令行**（`process.execPath` + `process.argv`）重新拉起。helper 启动前先校验文件是否真的在盘上，并监听真实的 `spawn` 事件——**拉起失败时保持宿主存活并把错误回给前端**，绝不「以为重启了其实什么都没起」。
-3. **关闭**：
-   - **有可用单元名**（哪怕未能证明自己是 MainPID）：`systemctl --user stop <unit>` 停掉整个单元（systemd 会发 SIGTERM 让我们优雅退出），避免 `Restart=` 把「关闭」变回「重启」。
-   - **无监督**：只优雅退出。**注意**：若外部监督进程是 `Restart=always` 且没有可用的单元名，退出会被它拉回——插件无权覆盖不属于自己的 supervisor，这是设计边界。
-4. **Desktop（Electron）**：DSH 没有给插件开放「重启/退出整个应用」的 API，而且光重启 host 进程只会让 Electron 外壳看着子进程死掉、弹出错误框，并不是真正的重启。所以桌面端改为**重启整个应用**，而且**顺序是关键**：
-
-   1. host 先 flush 会话（不等外壳死——Windows 上子进程常随父进程的 job 一起被回收，收尾钩子未必有机会跑）；
-   2. detached helper 先**单独杀掉 Electron 应用主进程**（不带 `/T` 树杀：helper 的父进程就是 host、host 又是外壳的子进程，树杀会把自己也带走）；
-   3. 外壳一死，就没有任何代码还能弹「应用无法启动或已意外停止」的框了；
-   4. helper 等 host 自己结束（超时才强杀），回收残留的渲染/GPU 进程，再以**无应用路径参数**重新启动应用二进制（`process.execPath`）——即正常启动一次 GUI；「关闭」则只关外壳、不重拉。
-
-   **为什么必须「先杀外壳、后让 host 退出」**：外壳只有在**它自己**发起关闭时才认为 host 退出是正常的（内部 `stopping` 标志），而插件没有任何 IPC 通道能让它置位；只要 host 先死，外壳就会判定为「意外停止」→ 弹崩溃框 + 写 crash 报告。反过来，先杀外壳则什么都没留下。helper 以 `ELECTRON_RUN_AS_NODE=1` 启动、拉起 GUI 时再剥掉该标志。
-   
-   桌面分支的 kill+重拉逻辑用**假进程树**做了隔离端到端验证（真机重启体验需你在自己的 dsh-desktop 上确认）。
-
----
-
 ## 配置与安全
 
 - 配置存在 `$DSH_HOME/dsh-power-menu.json`（web 与 desktop **共享同一份**，一个开关值两端一致），原子写、权限 0600。
@@ -78,6 +54,8 @@ npm test        # node --test：纯函数 + relaunch-helper 的隔离端到端�
 
 - `test/desktop-restart.test.js` — `buildRelaunch` / `classifySupervisor` / helper 是否在盘；并用**假进程树**（一个 node 冒充 Electron 外壳、一个充当 host）真跑 `relaunch-helper.cjs`：验证 `desktop-restart` 会杀掉外壳并重拉、`desktop-shutdown` 只杀外壳不重拉。不触碰任何正在运行的 DSH 实例。
 
-## License
+## 许可证
 
-MIT + Commons Clause
+本项目采用 **MIT + Commons Clause**：可以免费使用、修改、分发，包括在公司内部使用；但**不得转售**本软件或其修改版，也不得将其作为收费产品/服务提供。
+
+如需转售授权或商业合作，请通过邮件 hellocta@foxmail.com 联系作者。详见 [LICENSE](./LICENSE)。
