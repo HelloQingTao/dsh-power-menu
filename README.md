@@ -33,26 +33,24 @@ dsh plugin --profile web add dsh-power-menu
 dsh plugin --profile web add /path/to/dsh-power-menu
 ```
 
-安装后**需要重启一次**该 dsh 实例（改的是 index.js / package.json 层，不是纯前端热更新）。web 实例通常由 systemd / pm2 托管，重启即生效。
+安装后重启一次 dsh 即生效。
 
 ---
 
 ## 配置与安全
 
-- 配置存在 `$DSH_HOME/dsh-power-menu.json`（web 与 desktop **共享同一份**，一个开关值两端一致），原子写、权限 0600。
-- HTTP 路由**只接受本机 loopback** 请求（peer 地址 + Host 头双重校验，防 DNS rebinding），非本机一律 403。
-- 重启/关闭都带二次确认；接口**先执行再应答**：成功回 `202`（带 `via` 说明走 systemd 还是 helper），执行被拒绝（如 helper 拉起失败）回 `502` 且宿主保活，前端展示错误。
+- 显示开关存在 `$DSH_HOME/dsh-power-menu.json`，web 与桌面端共用一份。
+- 重启与关闭都需二次确认，且只有本机发起的请求才会被执行。
 
 ---
 
 ## 开发 / 测试
 
 ```bash
-cd dsh-power-menu
-npm test        # node --test：纯函数 + relaunch-helper 的隔离端到端（假进程树）
+npm test
 ```
 
-- `test/desktop-restart.test.js` — `buildRelaunch` / `classifySupervisor` / helper 是否在盘；并用**假进程树**（一个 node 冒充 Electron 外壳、一个充当 host）真跑 `relaunch-helper.cjs`：验证 `desktop-restart` 会杀掉外壳并重拉、`desktop-shutdown` 只杀外壳不重拉。不触碰任何正在运行的 DSH 实例。
+---
 
 ## 许可证
 
