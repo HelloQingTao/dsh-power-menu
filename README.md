@@ -41,6 +41,7 @@ dsh plugin --profile web add /path/to/dsh-power-menu
 
 - 显示开关存在 `$DSH_HOME/dsh-power-menu.json`，web 与桌面端共用一份。
 - 重启与关闭都需二次确认，且只有本机发起的请求才会被执行。
+- **桌面端（macOS）重启**：关闭应用与重新拉起由一个独立的 `launchctl` 一次性任务（`com.dsh-power-menu.desktop-action`）完成——它不在应用自己的进程组里，因此应用被关掉后它仍活着，会等旧实例真正退出后再用 `open -n <App>.app` 拉起新实例。这是修复「点重启之后应用没再起来」的关键（见 `index.js` 里 `buildLaunchdScript` 上方说明）。Windows 仍走内置的 detached helper。
 
 ---
 
