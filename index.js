@@ -38,7 +38,7 @@
 //     node; that flag is stripped from the child env so the relaunch starts the
 //     real GUI.
 
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync } from 'node:fs';
 import { access, constants as fsConstants, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -323,6 +323,120 @@ export function buildRelaunch(proc = process) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// macOS whole-app relaunch via launchd
+//
+// On macOS the helper alone cannot finish a desktop restart. Force-closing the
+// app is a close REQUEST the app may veto, and `open`/`launchctl kickstart -k`
+// reopens the app deliberately; completing the close from outside then terminates
+// the app's whole process coalition — the host AND the detached helper. The
+// helper's own log stops at "reaping orphans": its post-kill sleep never wakes,
+// and the relaunch is never attempted. That is the "点重启后应用就没了" symptom.
+//
+// The fix is to hand the remaining work to a process in a DIFFERENT coalition:
+// `launchctl submit` has launchd raise a one-shot job. It outlives the kill that
+// takes the app down, waits for the shell and host to be genuinely gone, then
+// reopens the app. All the timing logic lives in that shell script (see
+// buildLaunchdScript), which is unit-tested.
+// ---------------------------------------------------------------------------
+
+/** `open -n <bundle>` needs a real .app path; derive it from the binary inside it. */
+export function resolveAppBundle(execPath) {
+  if (typeof execPath !== 'string' || execPath === '') return undefined;
+  const marker = '.app/';
+  const at = execPath.indexOf(marker);
+  if (at !== -1) return execPath.slice(0, at + '.app'.length);
+  return execPath.endsWith('.app') ? execPath : undefined;
+}
+
+/** Quote one argument for `/bin/sh`. */
+export function shellQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * The `/bin/sh -c` body of the launchd job. Pure — no process/platform access —
+ * so its shell syntax is unit-tested.
+ *
+ *   sleep a hair        (let the 202 reach the page before the socket dies)
+ *   TERM the shell      (close FIRST, while the host is alive → no crash dialog)
+ *   wait for the shell  (a relaunch before it is gone just wakes the dying app)
+ *   KILL it if it lingers
+ *   wait for the host   (the host's graceful shutdown rides on the shell's death)
+ *   KILL it if it lingers
+ *   relaunch            (`open -n <bundle>`, omitted for a plain shutdown)
+ */
+export function buildLaunchdScript(options) {
+  const { shellPid, hostPid, relaunch = null, logPath = '', killDelaySeconds = 0.4, maxTicks = 50, pollSeconds = 0.2, label = '', markerPath = '' } = options;
+  const steps = [];
+  const mark = step => {
+    if (logPath) steps.push(`echo "$(date +%H:%M:%S) [launchd $$] ${step}" >> ${shellQuote(logPath)}`);
+  };
+  // One-shot guard. `launchctl submit` jobs that exit inside launchd's
+  // "minimum runtime" window (10s) are treated as crashes and RESPAWNED, which
+  // would re-run this whole script — and its `open -n` — every ~10s forever:
+  // exactly the "a new dsh window keeps flashing / gets pulled to front" bug.
+  // Claim a per-restart marker first; if we are ever re-run, just retire the job
+  // and do nothing.
+  if (markerPath) {
+    steps.push(`if [ -e ${shellQuote(markerPath)} ]; then ${label ? `/bin/launchctl remove ${shellQuote(label)}; ` : ''}exit 0; fi`);
+    steps.push(`: > ${shellQuote(markerPath)}`);
+  }
+  steps.push(killDelaySeconds > 0 ? `sleep ${killDelaySeconds}` : ':');
+  mark('term-shell');
+  steps.push(`kill -TERM ${shellPid} 2>/dev/null`);
+  steps.push(`i=0; while kill -0 ${shellPid} 2>/dev/null && [ $i -lt ${maxTicks} ]; do sleep ${pollSeconds}; i=$((i+1)); done`);
+  steps.push(`kill -KILL ${shellPid} 2>/dev/null`);
+  mark('wait-host');
+  steps.push(`i=0; while kill -0 ${hostPid} 2>/dev/null && [ $i -lt ${maxTicks} ]; do sleep ${pollSeconds}; i=$((i+1)); done`);
+  steps.push(`kill -KILL ${hostPid} 2>/dev/null`);
+  if (relaunch && typeof relaunch.cmd === 'string' && relaunch.cmd !== '') {
+    mark('relaunch');
+    const argv = [relaunch.cmd, ...(Array.isArray(relaunch.args) ? relaunch.args : [])];
+    steps.push(argv.map(shellQuote).join(' '));
+  }
+  mark('done');
+  // Retire the job so launchd cannot respawn it (belt-and-suspenders with the
+  // marker guard above). Removing ourselves from inside the job is safe and is
+  // what makes the whole thing genuinely one-shot.
+  if (label) steps.push(`/bin/launchctl remove ${shellQuote(label)}`);
+  return steps.join('; ');
+}
+
+/** The label of the one-shot launchd job. Fixed, so a re-submit replaces it. */
+export const LAUNCHD_LABEL = 'com.dsh-power-menu.desktop-action';
+
+/**
+ * Raise the one-shot launchd job. `execFileSync` is injectable for tests.
+ * @returns {{ok: true} | {ok: false, error: string}}
+ */
+export function scheduleLaunchdJob(options, deps = {}) {
+  const exec = deps.execFileSync ?? execFileSync;
+  const label = deps.label ?? LAUNCHD_LABEL;
+  const markerPath = deps.markerPath ?? join(resolveHome(), '.dsh-power-menu.launchd-once');
+  // Fresh marker for THIS restart, so the one-shot guard lets the job run through
+  // exactly once instead of thinking it already ran.
+  try {
+    rmSync(markerPath, { force: true });
+  } catch {
+    /* best effort — a stale marker would only suppress a relaunch, not break it */
+  }
+  const script = buildLaunchdScript({ ...options, label, markerPath });
+  // A previous job that already fired is still listed (state "exited"); clear it
+  // so the label is reusable. Ignore "not found".
+  try {
+    exec('/bin/launchctl', ['remove', label], { stdio: 'ignore' });
+  } catch {
+    /* not loaded — fine */
+  }
+  try {
+    exec('/bin/launchctl', ['submit', '-l', label, '--', '/bin/sh', '-c', script], { stdio: 'ignore' });
+  } catch (e) {
+    return { ok: false, error: describe(e) };
+  }
+  return { ok: true };
+}
+
 /**
  * Create the executor. `ctx` is used lazily for `appExit` and `sessions` so the
  * route can be wired before those services exist.
@@ -521,6 +635,27 @@ export function createPowerController(ctx) {
       const shellPid = typeof process.ppid === 'number' ? process.ppid : 0;
       if (!shellPid || shellPid <= 1) {
         return { ok: false, action: 'restart', error: 'cannot resolve the desktop shell process (ppid unavailable)' };
+      }
+      // macOS: let launchd run the close-and-reopen, because only a process in a
+      // different coalition survives the kill that takes the app down (see
+      // buildLaunchdScript). If we cannot locate the .app bundle, or launchd is
+      // unavailable, fall through to the in-tree helper.
+      if (process.platform === 'darwin') {
+        const bundle = resolveAppBundle(process.execPath);
+        if (bundle === undefined) {
+          powerLog('desktop restart: no .app bundle in execPath, using helper');
+        } else {
+          await this.flush({ timeoutMs: 1200, delayMs: 0 });
+          const scheduled = scheduleLaunchdJob({
+            shellPid,
+            hostPid: process.pid,
+            relaunch: { cmd: '/usr/bin/open', args: ['-n', bundle] },
+            logPath: join(resolveHome(), LOG_FILE),
+          });
+          powerLog(`desktop restart via launchd ${JSON.stringify(scheduled)} bundle=${bundle}`);
+          if (scheduled.ok) return { ok: true, action: 'restart', via: 'launchd' };
+          powerLog('desktop restart: launchd submit failed, falling back to helper');
+        }
       }
       const handed = await this.desktopHandOff({ mode: 'desktop-restart', oldPid: process.pid }, shellPid);
       if (!handed.ok) return { ok: false, action: 'restart', error: handed.error };
