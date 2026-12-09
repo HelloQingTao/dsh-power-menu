@@ -18,12 +18,27 @@
 //   • Shutdown: no relaunch — just exit gracefully. Under an external supervisor
 //     (systemd/pm2/Restart=always) that exit may be turned back into a restart;
 //     a plugin cannot override a supervisor it does not own (documented).
-//   • Desktop (Electron): process.execPath is the app binary and the helper is
-//     launched with ELECTRON_RUN_AS_NODE=1; the relaunch strips that flag so the
-//     real GUI comes back. This path is best-effort (cannot be verified on a
-//     machine without the desktop app).
+//   • Desktop (Electron): there is no plugin-facing "restart app" API, and a
+//     host-only relaunch just re-execs the host node script (which leaves the
+//     Electron shell with a dead child → error dialog, not a working restart).
+//     So the helper restarts the WHOLE app — and the ORDER is load-bearing:
+//     it closes the Electron shell FIRST, while this host is still alive, and
+//     this host then shuts itself down through dsh's own graceful path (the
+//     shell's death closes the IPC channel, and the host runtime turns that
+//     'disconnect' into a full shutdown: flush sessions, then exit).
+//     Doing it the other way round (host exits, helper closes the shell after)
+//     is what used to pop the "应用无法启动或已意外停止" crash dialog: the shell
+//     only treats a host exit as normal when the SHELL asked for it, and it has
+//     no IPC channel a plugin can use to ask. With the shell already gone there
+//     is no code left to report anything.
+//     Because the host must die on its own terms, these paths deliberately do
+//     NOT call `process.exit` — forcing an exit while the shell is still up is
+//     exactly what raises the dialog.
+//     Helpers are launched with ELECTRON_RUN_AS_NODE=1 so they run as plain
+//     node; that flag is stripped from the child env so the relaunch starts the
+//     real GUI.
 
-import { readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { access, constants as fsConstants, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -54,6 +69,16 @@ const ENDPOINTS = [
 ];
 
 const HELPER_PATH = fileURLToPath(new URL('./relaunch-helper.cjs', import.meta.url));
+const LOG_FILE = 'dsh-power-menu.log';
+
+/** Append one diagnostic line to `$DSH_HOME/dsh-power-menu.log` (never throws). */
+function powerLog(message) {
+  try {
+    appendFileSync(join(resolveHome(), LOG_FILE), `${new Date().toISOString()} [host ${process.pid}] ${message}\n`);
+  } catch {
+    /* logging must never break the action */
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -324,8 +349,9 @@ export function createPowerController(ctx) {
       return {
         restart: true,
         shutdown: true,
-        // "process" = true process replacement; "session" = the page reloads.
-        mode: 'process',
+        // "app" = the whole Electron app is restarted/quit (desktop);
+        // "process" = this host process is replaced and the page reloads (web).
+        mode: isDesktop() ? 'app' : 'process',
         supervisor: supervisor.kind,
       };
     },
@@ -363,19 +389,42 @@ export function createPowerController(ctx) {
     },
 
     /**
-     * Spawn the detached helper that relaunches us once we exit.
+     * Exit the desktop host process for real.
      *
-     * This NEVER claims success from a bare spawn() call: a failed spawn arrives
-     * asynchronously as an 'error' event, so a try/catch would miss it and the
-     * caller would exit with nothing left to bring the host back. We resolve only
-     * on the real 'spawn' event. The helper must also ship on disk first.
+     * `appExit` only records `process.exitCode` — it never forces an exit — and on
+     * the desktop host the parent IPC channel keeps the event loop alive, so the
+     * process would linger forever. The detached helper waits for this pid to die
+     * before it closes the Electron shell, so without a hard exit the whole action
+     * silently times out (the exact "点了没反应" symptom). Dispose best-effort,
+     * then force `process.exit` so the helper can proceed.
+     */
+    async desktopExit(code) {
+      await this.flush({ timeoutMs: 800, delayMs: 200 });
+      try {
+        const appExit = ctx.get('appExit');
+        if (typeof appExit === 'function') appExit(code);
+      } catch {
+        /* best-effort dispose */
+      }
+      powerLog(`desktopExit(${code}) -> forcing process.exit in 400ms`);
+      setTimeout(() => process.exit(code), 400);
+    },
+
+    /**
+     * Spawn the detached helper and resolve ONLY on the real 'spawn' event.
+     *
+     * A failed spawn arrives asynchronously as an 'error' event, so a try/catch
+     * would miss it and the caller would exit with nothing left to bring the
+     * process back. `payload.mode` selects what the helper does once we exit:
+     *   'relaunch'         — web/unsupervised: re-exec this exact command line
+     *   'desktop-restart'  — desktop: close the Electron shell, then relaunch it
+     *   'desktop-shutdown' — desktop: close the Electron shell, do not relaunch
      * @returns {Promise<{ok: true} | {ok: false, error: string}>}
      */
-    async spawnRelaunch() {
+    async spawnHelper(payload) {
       if (!(await helperExists())) {
         return { ok: false, error: 'relaunch helper is missing on disk' };
       }
-      const payload = JSON.stringify({ oldPid: process.pid, ...buildRelaunch() });
       const env = { ...process.env };
       if (isDesktop()) env.ELECTRON_RUN_AS_NODE = '1';
       return await new Promise(resolvePromise => {
@@ -387,7 +436,7 @@ export function createPowerController(ctx) {
         };
         let child;
         try {
-          child = spawn(process.execPath, [HELPER_PATH, payload], {
+          child = spawn(process.execPath, [HELPER_PATH, JSON.stringify(payload)], {
             detached: true,
             stdio: 'ignore',
             windowsHide: true,
@@ -405,6 +454,98 @@ export function createPowerController(ctx) {
       });
     },
 
+    /** Classic self-relaunch — used for dsh web / an unsupervised node process. */
+    async spawnRelaunch() {
+      return await this.spawnHelper({ mode: 'relaunch', oldPid: process.pid, ...buildRelaunch() });
+    },
+
+    /**
+     * Desktop: flush, hand the work to the detached helper, and get out of the way.
+     *
+     * The helper kills the Electron shell first. We deliberately do NOT call
+     * `process.exit` here: the shell is still alive at this instant, and a forced
+     * host exit is exactly the "unrequested host exit" that raises the crash
+     * dialog. Whether this host then exits via dsh's `disconnect` hook or is
+     * reaped by the OS along with its parent does not matter — by the time it
+     * goes, the shell (the only thing that can report anything) is already gone.
+     *
+     * Because the host may be torn down without running its shutdown hooks (on
+     * Windows a child is commonly reaped with its parent's job object — measured
+     * on this machine), sessions are flushed HERE, before the hand-off, rather
+     * than left to a hook that may never run.
+     *
+     * A short timer is kept only as a safety net: if the helper died before it
+     * could act, nothing else would ever take the shell down, so fall back to the
+     * old forced exit rather than leaving a host that claims to be restarting but
+     * never does.
+     */
+    async desktopHandOff(payload, shellPid) {
+      // Flush BEFORE handing off. Once the shell dies this host may be torn down
+      // immediately by the OS (on Windows a child is often reaped with its
+      // parent's job object), so the 'disconnect' hook does not always get to run.
+      // Flushing here is what keeps the last writes safe either way.
+      await this.flush({ timeoutMs: 1200, delayMs: 0 });
+      const spawned = await this.spawnHelper({
+        ...payload,
+        shellPid,
+        cmd: process.execPath,
+        args: [],
+        cwd: process.cwd(),
+        electron: true,
+        logPath: join(resolveHome(), LOG_FILE),
+        killDelayMs: 350,
+      });
+      powerLog(`desktop hand-off mode=${payload.mode} shellPid=${shellPid} spawn=${JSON.stringify(spawned)}`);
+      if (!spawned.ok) {
+        console.error('[dsh-power-menu] desktop action aborted, host kept alive:', spawned.error);
+        return { ok: false, error: spawned.error };
+      }
+      // Safety net only — normally the helper has killed the shell long before this.
+      const timer = setTimeout(() => {
+        powerLog('desktop hand-off safety net fired: helper did not take the shell down, forcing host exit');
+        this.desktopExit(0);
+      }, 20000);
+      if (typeof timer.unref === 'function') timer.unref();
+      return { ok: true };
+    },
+
+    /**
+     * Desktop restart: the whole Electron app goes down and comes back.
+     * `process.ppid` is the Electron main (shell) — the host node process is its
+     * direct child. The helper kills the shell (no tree kill — see the helper),
+     * waits for this host to finish its own shutdown, reaps the leftovers and
+     * launches `process.execPath` again with no app-path argument so the packaged
+     * GUI starts normally.
+     */
+    async desktopRestart() {
+      const shellPid = typeof process.ppid === 'number' ? process.ppid : 0;
+      if (!shellPid || shellPid <= 1) {
+        return { ok: false, action: 'restart', error: 'cannot resolve the desktop shell process (ppid unavailable)' };
+      }
+      const handed = await this.desktopHandOff({ mode: 'desktop-restart', oldPid: process.pid }, shellPid);
+      if (!handed.ok) return { ok: false, action: 'restart', error: handed.error };
+      return { ok: true, action: 'restart', via: 'desktop-shell' };
+    },
+
+    /** Desktop quit: close the whole Electron app, no relaunch. */
+    async desktopShutdown() {
+      const shellPid = typeof process.ppid === 'number' ? process.ppid : 0;
+      if (!shellPid || shellPid <= 1) {
+        // Cannot reach the shell — fall back to a plain (forced) host exit.
+        powerLog('desktopShutdown: no shellPid, falling back to host exit');
+        void this.desktopExit(0);
+        return { ok: true, action: 'shutdown', via: 'exit' };
+      }
+      const handed = await this.desktopHandOff({ mode: 'desktop-shutdown', oldPid: process.pid }, shellPid);
+      if (!handed.ok) {
+        // The helper could not start — a forced exit is the only option left.
+        powerLog('desktopShutdown: hand-off failed, falling back to forced host exit');
+        void this.desktopExit(0);
+        return { ok: true, action: 'shutdown', via: 'exit' };
+      }
+      return { ok: true, action: 'shutdown', via: 'desktop-shell' };
+    },
+
     async restart() {
       if (supervisor.kind === 'systemd') {
         // A systemd unit (and this process is its MainPID) will bring us back on
@@ -413,18 +554,21 @@ export function createPowerController(ctx) {
         void this.gracefulExit(0);
         return { ok: true, action: 'restart', via: 'systemd' };
       }
-      // Desktop (Electron) or an unsupervised process: we must relaunch ourselves.
-      // If the helper cannot start we keep the host alive and report the failure.
+      // Desktop (Electron): restart the whole app, not just this host process.
+      if (isDesktop()) return await this.desktopRestart();
+      // Web / unsupervised process: relaunch ourselves.
       const spawned = await this.spawnRelaunch();
       if (!spawned.ok) {
         console.error('[dsh-power-menu] restart aborted, host kept alive:', spawned.error);
         return { ok: false, action: 'restart', error: spawned.error };
       }
       void this.gracefulExit(0);
-      return { ok: true, action: 'restart', via: isDesktop() ? 'desktop-helper' : 'helper' };
+      return { ok: true, action: 'restart', via: 'helper' };
     },
 
     async shutdown() {
+      // Desktop (Electron): quit the whole app.
+      if (isDesktop() && supervisor.kind !== 'systemd') return await this.desktopShutdown();
       // If we know the unit (even without proving we are its MainPID), let systemd
       // stop the whole unit — that is a real shutdown, not an exit that Restart=
       // turns back into a restart.
