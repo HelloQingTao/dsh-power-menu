@@ -12,7 +12,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,6 +104,22 @@ test('buildLaunchdScript honours killDelaySeconds so the 202 reaches the page fi
   assert.ok(buildLaunchdScript({ shellPid: 1, hostPid: 2, killDelaySeconds: 0 }).startsWith(':;'));
 });
 
+test('buildLaunchdScript is one-shot: marker guard up front, self-retire at the end', () => {
+  const script = buildLaunchdScript({
+    shellPid: 1,
+    hostPid: 2,
+    relaunch: { cmd: '/usr/bin/open', args: ['-n', '/A.app'] },
+    label: 'x.y',
+    markerPath: '/tmp/dpm-once',
+  });
+  assert.ok(script.startsWith("if [ -e '/tmp/dpm-once' ]"), 'marker guard runs first');
+  assert.ok(script.includes('exit 0'), 'a re-run exits instead of relaunching again');
+  // Self-retire must be the very last step, after `open` has already fired.
+  assert.ok(script.trimEnd().endsWith("/bin/launchctl remove 'x.y'"), 'retires the job last');
+  // Without a label/marker there is no guard (backwards compatible for shutdown tests).
+  assert.equal(buildLaunchdScript({ shellPid: 1, hostPid: 2 }).includes('exit 0'), false);
+});
+
 test('scheduleLaunchdJob removes any stale label, then submits the script', () => {
   const calls = [];
   const fakeExec = (cmd, args) => {
@@ -111,7 +127,7 @@ test('scheduleLaunchdJob removes any stale label, then submits the script', () =
   };
   const result = scheduleLaunchdJob(
     { shellPid: 5, hostPid: 6, relaunch: { cmd: '/usr/bin/open', args: ['-n', '/A.app'] } },
-    { execFileSync: fakeExec, label: 'test.label' },
+    { execFileSync: fakeExec, label: 'test.label', markerPath: join(tmpdir(), 'dpm-fake-marker') },
   );
   assert.deepEqual(result, { ok: true });
   assert.equal(calls.length, 2);
@@ -168,38 +184,54 @@ function spawnDummyTree() {
 }
 
 test(
-  'macOS: launchctl job closes shell+host then runs the relaunch command',
+  'macOS: launchctl job closes shell+host, runs the relaunch exactly ONCE, then retires',
   { skip: process.platform !== 'darwin' && 'launchctl is macOS only' },
   async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dpm-launchd-'));
     const label = `com.dsh-power-menu.test.${process.pid}`;
     try {
-      const marker = join(dir, 'relaunched.txt');
+      const runs = join(dir, 'runs.txt');
+      const onceMarker = join(dir, 'once.marker');
       const { shellPid, hostPid } = await spawnDummyTree();
 
       const scheduled = scheduleLaunchdJob(
         {
           shellPid,
           hostPid,
-          relaunch: { cmd: NODE, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ok')`] },
+          // Each invocation appends a line, so a respawn would show up as a 2nd run.
+          relaunch: { cmd: NODE, args: ['-e', `require('node:fs').appendFileSync(${JSON.stringify(runs)}, 'run\\n')`] },
           logPath: join(dir, 'launchd.log'),
           killDelaySeconds: 0.1,
           maxTicks: 30,
           pollSeconds: 0.1,
         },
-        { label },
+        { label, markerPath: onceMarker },
       );
       assert.equal(scheduled.ok, true, 'launchctl submit succeeded');
 
       // Both the shell and the host must be gone, and then the relaunch must run.
       await waitUntil(() => !alive(shellPid), 12000, 'dummy shell to die');
       await waitUntil(() => !alive(hostPid), 12000, 'dummy host to die');
-      await waitUntil(() => existsSync(marker), 12000, 'relaunch marker');
-      assert.equal(readFileSync(marker, 'utf8'), 'ok');
+      await waitUntil(() => existsSync(runs), 12000, 'relaunch run');
+
+      // Regression: launchd respawns a submitted job that exits inside its
+      // minimum-runtime window (10s). Without the guard/self-retire that meant a
+      // fresh `open -n` — a flashing new window — every ~10s. Wait past that
+      // window and prove there is still exactly ONE run.
+      await new Promise(r => setTimeout(r, 11000));
+      const lines = readFileSync(runs, 'utf8').trim().split('\n').filter(Boolean);
+      assert.equal(lines.length, 1, 'job must NOT respawn and relaunch again');
+      // And it retires itself so it is no longer even listed.
+      let listed = '';
+      try {
+        listed = execFileSync('/bin/launchctl', ['list'], { encoding: 'utf8' });
+      } catch {
+        listed = '';
+      }
+      assert.equal(listed.includes(label), false, 'one-shot job retired itself');
     } finally {
       rmSync(dir, { recursive: true, force: true });
       try {
-        const { execFileSync } = await import('node:child_process');
         execFileSync('/bin/launchctl', ['remove', label], { stdio: 'ignore' });
       } catch {
         /* already gone */

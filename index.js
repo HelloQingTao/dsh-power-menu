@@ -38,7 +38,7 @@
 //     node; that flag is stripped from the child env so the relaunch starts the
 //     real GUI.
 
-import { appendFileSync, readFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync } from 'node:fs';
 import { access, constants as fsConstants, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -367,11 +367,21 @@ export function shellQuote(value) {
  *   relaunch            (`open -n <bundle>`, omitted for a plain shutdown)
  */
 export function buildLaunchdScript(options) {
-  const { shellPid, hostPid, relaunch = null, logPath = '', killDelaySeconds = 0.4, maxTicks = 50, pollSeconds = 0.2 } = options;
+  const { shellPid, hostPid, relaunch = null, logPath = '', killDelaySeconds = 0.4, maxTicks = 50, pollSeconds = 0.2, label = '', markerPath = '' } = options;
   const steps = [];
   const mark = step => {
     if (logPath) steps.push(`echo "$(date +%H:%M:%S) [launchd $$] ${step}" >> ${shellQuote(logPath)}`);
   };
+  // One-shot guard. `launchctl submit` jobs that exit inside launchd's
+  // "minimum runtime" window (10s) are treated as crashes and RESPAWNED, which
+  // would re-run this whole script — and its `open -n` — every ~10s forever:
+  // exactly the "a new dsh window keeps flashing / gets pulled to front" bug.
+  // Claim a per-restart marker first; if we are ever re-run, just retire the job
+  // and do nothing.
+  if (markerPath) {
+    steps.push(`if [ -e ${shellQuote(markerPath)} ]; then ${label ? `/bin/launchctl remove ${shellQuote(label)}; ` : ''}exit 0; fi`);
+    steps.push(`: > ${shellQuote(markerPath)}`);
+  }
   steps.push(killDelaySeconds > 0 ? `sleep ${killDelaySeconds}` : ':');
   mark('term-shell');
   steps.push(`kill -TERM ${shellPid} 2>/dev/null`);
@@ -386,6 +396,10 @@ export function buildLaunchdScript(options) {
     steps.push(argv.map(shellQuote).join(' '));
   }
   mark('done');
+  // Retire the job so launchd cannot respawn it (belt-and-suspenders with the
+  // marker guard above). Removing ourselves from inside the job is safe and is
+  // what makes the whole thing genuinely one-shot.
+  if (label) steps.push(`/bin/launchctl remove ${shellQuote(label)}`);
   return steps.join('; ');
 }
 
@@ -399,7 +413,15 @@ export const LAUNCHD_LABEL = 'com.dsh-power-menu.desktop-action';
 export function scheduleLaunchdJob(options, deps = {}) {
   const exec = deps.execFileSync ?? execFileSync;
   const label = deps.label ?? LAUNCHD_LABEL;
-  const script = buildLaunchdScript(options);
+  const markerPath = deps.markerPath ?? join(resolveHome(), '.dsh-power-menu.launchd-once');
+  // Fresh marker for THIS restart, so the one-shot guard lets the job run through
+  // exactly once instead of thinking it already ran.
+  try {
+    rmSync(markerPath, { force: true });
+  } catch {
+    /* best effort — a stale marker would only suppress a relaunch, not break it */
+  }
+  const script = buildLaunchdScript({ ...options, label, markerPath });
   // A previous job that already fired is still listed (state "exited"); clear it
   // so the label is reusable. Ignore "not found".
   try {
