@@ -40,18 +40,22 @@ window.__ModuleLoader__.load({
         shutdown: '关闭',
         restartDesc: '重新启动当前服务',
         shutdownDesc: '停止当前服务',
-        refresh: '刷新页面',
+        restartDescDesktop: '重新启动整个应用',
+        shutdownDescDesktop: '关闭整个应用',
+        refresh: '重载页面',
         refreshDesc: '重新加载当前页面',
         restartConfirmTitle: '确定重启？',
         restartConfirmDesc: '当前会话会短暂中断，服务重启后页面会自动重连。',
+        restartConfirmDescDesktop: '整个 DeepSeek Harness 会重启：窗口先关闭，随后自动重新打开。',
         shutdownConfirmTitle: '确定关闭？',
         shutdownConfirmDesc: '服务将停止，需要手动重新启动。',
+        shutdownConfirmDescDesktop: '整个 DeepSeek Harness 会完全退出，之后需要你手动重新打开应用。',
         confirm: '确定',
         cancel: '取消',
         restarting: '正在重启…',
         shuttingDown: '正在关闭…',
         workingHint: '请稍候，页面会自动恢复。',
-        restartTimeout: '重启超时，服务可能尚未恢复，请稍后手动刷新页面。',
+        restartTimeout: '重启超时，服务可能尚未恢复，请稍后手动重载页面。',
         shutdownTimeout: '关闭超时，服务可能仍在运行。',
         shutdownDone: '服务已关闭',
         shutdownDoneHint: '服务已停止，现在可以关闭此页面。',
@@ -60,7 +64,7 @@ window.__ModuleLoader__.load({
         failedPrefix: '操作失败：',
         retry: '重试',
         settingsTitle: '显示电源选项',
-        settingsDesc: '在设置面板右上角显示「电源」按钮（刷新 / 重启 / 关闭）。',
+        settingsDesc: '在设置面板右上角显示「电源」按钮（重载 / 重启 / 关闭）。',
         switchAria: '显示电源选项',
       },
       en: {
@@ -70,12 +74,16 @@ window.__ModuleLoader__.load({
         shutdown: 'Shut down',
         restartDesc: 'Restart the running service',
         shutdownDesc: 'Stop the running service',
-        refresh: 'Refresh page',
+        restartDescDesktop: 'Restart the whole app',
+        shutdownDescDesktop: 'Quit the whole app',
+        refresh: 'Reload page',
         refreshDesc: 'Reload this page',
         restartConfirmTitle: 'Restart now?',
         restartConfirmDesc: 'This session drops briefly; the page reconnects once the service is back.',
+        restartConfirmDescDesktop: 'The whole DeepSeek Harness app restarts: the window closes, then reopens automatically.',
         shutdownConfirmTitle: 'Shut down now?',
         shutdownConfirmDesc: 'The service will stop and must be started again manually.',
+        shutdownConfirmDescDesktop: 'The whole DeepSeek Harness app will quit; you will reopen it yourself.',
         confirm: 'Confirm',
         cancel: 'Cancel',
         restarting: 'Restarting…',
@@ -102,6 +110,16 @@ window.__ModuleLoader__.load({
     function t(key) {
       const table = DICT[currentLang()] || DICT.en;
       return table[key] ?? DICT.en[key] ?? key;
+    }
+    // Platform-aware text: on the desktop build restart/shutdown act on the whole
+    // Electron app, so use the "<key>Desktop" variant when it exists.
+    function td(key) {
+      if (state.platform === 'desktop') {
+        const table = DICT[currentLang()] || DICT.en;
+        const desktopKey = key + 'Desktop';
+        if (table[desktopKey] !== undefined) return table[desktopKey];
+      }
+      return t(key);
     }
 
     // A tiny signal channel for locale changes, so components re-render.
@@ -389,8 +407,8 @@ window.__ModuleLoader__.load({
     function renderItems(list) {
       list.replaceChildren();
       list.appendChild(buildItem({ iconHtml: ICON_REFRESH, label: t('refresh'), sub: t('refreshDesc'), onClick: () => { closeMenu(); window.location.reload(); } }));
-      list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: t('restartDesc'), onClick: () => openConfirmModal('restart') }));
-      list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: t('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
+      list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: td('restartDesc'), onClick: () => openConfirmModal('restart') }));
+      list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: td('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
     }
 
     // Second-step confirmation: a centered modal dialog portaled to <body>.
@@ -453,7 +471,7 @@ window.__ModuleLoader__.load({
             'div',
             { class: 'dpm-modal-confirm' },
             dom('div', { class: 'dpm-confirm-title', text: t(isRestart ? 'restartConfirmTitle' : 'shutdownConfirmTitle') }),
-            dom('div', { class: 'dpm-confirm-desc', text: t(isRestart ? 'restartConfirmDesc' : 'shutdownConfirmDesc') }),
+            dom('div', { class: 'dpm-confirm-desc', text: td(isRestart ? 'restartConfirmDesc' : 'shutdownConfirmDesc') }),
             dom(
               'div',
               { class: 'dpm-confirm-actions' },

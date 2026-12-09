@@ -1,6 +1,6 @@
 {
   "name": "dsh-power-menu",
-  "version": "0.1.0",
+  "version": "0.2.2",
   "description": "设置页电源选项：在设置面板右上角加一个电源按钮，下拉提供重启 / 关闭；通用分区里一行开关控制显隐，对 dsh web 与 dsh desktop 都生效 | Power menu for DeepSeek Harness settings: a power button in the settings header with Restart / Shut down, plus an on/off switch, working on both dsh web and dsh desktop",
   "type": "module",
   "main": "./index.js",
@@ -36,7 +36,7 @@
     "access": "public"
   },
   "scripts": {
-    "test": "node --test test/host.test.js && node test/integration-route.mjs && node test/client-smoke.mjs"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20",
@@ -56,7 +56,8 @@
     "compatibility": {
       "dshReleases": [
         "0.2.0-rc.2",
-        "0.2.2-rc.3"
+        "0.2.2-rc.3",
+        "0.2.2-rc.5"
       ]
     }
   }
