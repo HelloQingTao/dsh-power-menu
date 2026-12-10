@@ -201,6 +201,16 @@ function killOrphans(parentPid) {
   }
 }
 
+/**
+ * Whether the child spawned by spawnChild() may be launched with windowsHide.
+ * Only non-GUI (node) relaunches may be hidden. The packaged Electron app MUST be
+ * launched with windowsHide:false — see the long comment inside spawnChild().
+ * Exported so the unit tests can lock this rule.
+ */
+function hideWindowFor(electron) {
+  return !electron;
+}
+
 function spawnChild() {
   if (!(typeof payload.cmd === 'string' && payload.cmd !== '')) {
     process.exit(0);
@@ -208,13 +218,22 @@ function spawnChild() {
   }
   const env = { ...process.env };
   if (payload.electron) delete env.ELECTRON_RUN_AS_NODE;
-  log(`relaunching ${payload.cmd} (cwd=${payload.cwd || ''})`);
+  // NEVER start the GUI with windowsHide:true. On Windows `windowsHide` sets the
+  // child's STARTUPINFO (STARTF_USESHOWWINDOW + SW_HIDE), and Windows makes a
+  // process's FIRST ShowWindow ignore its own nCmdShow and use that STARTUPINFO
+  // value instead — so Electron's first window.show() is forced to SW_HIDE and the
+  // app comes back with its window created but invisible (process running, port
+  // listening, no foreground UI until a second ShowWindow e.g. second-instance).
+  // So hide only for non-GUI (node) relaunches; the real app must be launched
+  // with windowsHide:false.
+  const hideWindow = hideWindowFor(payload.electron);
+  log(`relaunching ${payload.cmd} (cwd=${payload.cwd || ''}, windowsHide=${hideWindow})`);
   try {
     const child = spawn(payload.cmd, Array.isArray(payload.args) ? payload.args : [], {
       cwd: typeof payload.cwd === 'string' && payload.cwd !== '' ? payload.cwd : undefined,
       detached: true,
       stdio: 'ignore',
-      windowsHide: true,
+      windowsHide: hideWindow,
       env,
     });
     child.unref();
@@ -225,8 +244,9 @@ function spawnChild() {
   process.exit(0);
 }
 
-(async () => {
-  log(`start mode=${mode} oldPid=${oldPid} shellPid=${shellPid}`);
+if (require.main === module) {
+  (async () => {
+    log(`start mode=${mode} oldPid=${oldPid} shellPid=${shellPid}`);
 
   if (mode === 'desktop-restart' || mode === 'desktop-shutdown') {
     // 0. Let the HTTP response for this action reach the page first.
@@ -285,4 +305,7 @@ function spawnChild() {
   }
   await sleep(PORT_GRACE_MS);
   spawnChild();
-})();
+  })();
+}
+
+module.exports = { hideWindowFor };
