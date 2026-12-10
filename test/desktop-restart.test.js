@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { buildRelaunch, helperExists, classifySupervisor } from '../index.js';
+import relaunchHelper from '../relaunch-helper.cjs';
 
 const HELPER = fileURLToPath(new URL('../relaunch-helper.cjs', import.meta.url));
 const NODE = process.execPath;
@@ -80,6 +81,18 @@ test('buildRelaunch mirrors the current command line', () => {
   assert.equal(r.cmd, process.execPath);
   assert.ok(Array.isArray(r.args));
   assert.equal(typeof r.electron, 'boolean');
+});
+
+test('hideWindowFor: the GUI relaunch must NOT be hidden (Windows first-ShowWindow bug)', () => {
+  // Regression: launching the Electron app with windowsHide:true makes Windows
+  // force the process's first ShowWindow to SW_HIDE, so the app restarts with its
+  // window created but invisible. GUI (electron=true) => windowsHide:false.
+  assert.equal(relaunchHelper.hideWindowFor(true), false);
+  assert.equal(relaunchHelper.hideWindowFor(false), true);
+  // And spawnChild must actually consume that decision.
+  const src = readFileSync(new URL('../relaunch-helper.cjs', import.meta.url), 'utf8');
+  assert.match(src, /const hideWindow = hideWindowFor\(payload\.electron\)/);
+  assert.match(src, /windowsHide:\s*hideWindow/);
 });
 
 test('classifySupervisor: unit in cgroup -> systemd; bare INVOCATION_ID -> none', () => {
