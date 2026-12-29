@@ -5,3 +5,4 @@ node_modules/
 
 # local temp/scratch per 2026-12 AGENTS rule
 temp/
+.playwright-cli/

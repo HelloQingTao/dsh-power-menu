@@ -60,6 +60,8 @@ export const API_PREFIX = '/api/dsh-power-menu';
 export const MAX_BODY_BYTES = 16 * 1024;
 export const DEFAULT_MCP_PORT = 48291;
 export const MCP_TOOL_NAMES = ['power_restart', 'power_shutdown', 'power_reload_page'];
+// Tools whose call must carry a reason note (persisted to history).
+const NOTE_TOOLS = ['power_restart', 'power_reload_page'];
 export const MCP_SERVER_NAME = 'dsh_power_menu';
 export const MCP_SERVER_ROW_ID = `mcp-server-${MCP_SERVER_NAME}`;
 const MCP_DSH_TOOL_NAMES = MCP_TOOL_NAMES.flatMap(tool => [
@@ -93,10 +95,18 @@ const LOG_FILE = 'dsh-power-menu.log';
 /** Append one diagnostic line to `$DSH_HOME/dsh-power-menu.log` (never throws). */
 function powerLog(message) {
   try {
-    appendFileSync(join(resolveHome(), LOG_FILE), `${new Date().toISOString()} [host ${process.pid}] ${message}\n`);
+    appendFileSync(join(resolveHome(), LOG_FILE), `${localStamp()} [host ${process.pid}] ${message}\n`);
   } catch {
     /* logging must never break the action */
   }
+}
+
+// Local-wall-clock stamp "YYYY-MM-DDTHH:mm:ss" (no timezone suffix) so log and
+// history lines read as the user's own clock instead of UTC.
+function localStamp() {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -879,8 +889,19 @@ const MCP_TOOL_DEFS = [
   },
   {
     name: 'power_reload_page',
-    description: '重新加载 DeepSeek Harness 的 Web 页面。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: '重新加载 DeepSeek Harness 的 Web 页面。note 必填：写明本次刷新的理由或事由。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: {
+          type: 'string',
+          description: '刷新理由或事由（必填）',
+          minLength: 1,
+        },
+      },
+      required: ['note'],
+      additionalProperties: false,
+    },
   },
 ];
 
@@ -1000,24 +1021,24 @@ async function executePowerTool(name, args, { store, controller, runtime, source
   if (!MCP_TOOL_NAMES.includes(name)) {
     return { ok: false, error: `unknown tool: ${name}` };
   }
-  // note is REQUIRED for power_restart: the caller must state the reason for
-  // restarting. Reject before touching history or the controller.
-  if (name === 'power_restart') {
+  // note is REQUIRED for power_restart and power_reload_page: the caller must
+  // state the reason. Reject before touching history or the controller.
+  if (NOTE_TOOLS.includes(name)) {
     if (typeof args?.note !== 'string' || args.note.trim() === '') {
       return {
         ok: false,
-        error: 'note is required: 请写明重启理由或事由',
+        error: 'note is required: 请写明本次操作的理由或事由',
       };
     }
   }
-  const note = name === 'power_restart' ? args.note.trim() : '';
+  const note = NOTE_TOOLS.includes(name) ? args.note.trim() : '';
   // History is written BEFORE the power action so restart/shutdown cannot lose it.
   appendHistory(store.home, {
-    ts: new Date().toISOString(),
+    ts: localStamp(),
     source,
     tool: name,
     ...(sessionId ? { sessionId } : {}),
-    ...(name === 'power_restart' ? { note } : {}),
+    ...(NOTE_TOOLS.includes(name) ? { note } : {}),
     result: 'ok',
   });
   if (name === 'power_reload_page') {

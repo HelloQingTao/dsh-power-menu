@@ -74,7 +74,7 @@ window.__ModuleLoader__.load({
         toolsLabel: '可用工具',
         toolRestartDesc: '重启整个应用',
         toolShutdownDesc: '关闭整个应用',
-        toolReloadDesc: '重载当前页面',
+        toolReloadDesc: '重载当前页面（须写明理由）',
         addBinding: '添加',
         removeBinding: '移除',
         bindingGlobal: '已添加到全局',
@@ -148,7 +148,7 @@ window.__ModuleLoader__.load({
         toolsLabel: 'Available tools',
         toolRestartDesc: 'Restart the whole app',
         toolShutdownDesc: 'Quit the whole app',
-        toolReloadDesc: 'Reload this page',
+        toolReloadDesc: 'Reload this page (a reason note is required)',
         addBinding: 'Add',
         removeBinding: 'Remove',
         bindingGlobal: 'Added globally',
@@ -452,7 +452,7 @@ window.__ModuleLoader__.load({
 .dpm-hero-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 .dpm-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
   font-size:11px;line-height:16px;color:var(--dpm-muted);border:1px solid var(--dpm-stroke);
-  background:var(--dpm-surface-2)}
+  background:var(--dpm-surface-2);transform:translateZ(0)}
 .dpm-pill[data-on="1"]{color:var(--dpm-ok);border-color:color-mix(in srgb, var(--dpm-ok) 32%, transparent);
   background:color-mix(in srgb, var(--dpm-ok) 10%, transparent)}
 .dpm-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
@@ -470,7 +470,8 @@ window.__ModuleLoader__.load({
 .dpm-card-desc{margin:3px 0 0;font-size:12px;line-height:17px;color:var(--dpm-muted)}
 .dpm-card-right{display:flex;align-items:center;gap:10px;flex:none}
 .dpm-status{font-size:11px;line-height:16px;padding:3px 9px;border-radius:999px;white-space:nowrap;
-  color:var(--dpm-muted);border:1px solid var(--dpm-stroke-soft);background:var(--dpm-surface-2)}
+  color:var(--dpm-muted);border:1px solid var(--dpm-stroke-soft);background:var(--dpm-surface-2);
+  transform:translateZ(0)}
 .dpm-status[data-on="1"]{color:var(--dpm-ok);border-color:color-mix(in srgb, var(--dpm-ok) 32%, transparent);
   background:color-mix(in srgb, var(--dpm-ok) 10%, transparent)}
 .dpm-status[data-err="1"]{color:var(--dpm-err);border-color:color-mix(in srgb, var(--dpm-err) 32%, transparent);
@@ -539,7 +540,8 @@ window.__ModuleLoader__.load({
 .dpm-detail-label{flex:none;color:var(--dpm-muted)}
 .dpm-detail-value{flex:1;min-width:0;word-break:break-all;color:var(--dpm-fg)}
 .dpm-result{font-size:10.5px;line-height:15px;padding:2px 8px;border-radius:999px;white-space:nowrap;
-  color:var(--dpm-ok);background:color-mix(in srgb, var(--dpm-ok) 12%, transparent)}
+  color:var(--dpm-ok);background:color-mix(in srgb, var(--dpm-ok) 12%, transparent);
+  transform:translateZ(0)}
 .dpm-result[data-err="1"]{color:var(--dpm-err);background:color-mix(in srgb, var(--dpm-err) 12%, transparent)}
 .dpm-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:26px 12px;
   color:var(--dpm-muted);font-size:12px}

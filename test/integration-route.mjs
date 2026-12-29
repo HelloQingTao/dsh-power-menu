@@ -118,9 +118,18 @@ try {
   assert.equal(reply.result.tools.length, 3);
   const restartDef = reply.result.tools.find(t => t.name === 'power_restart');
   assert.deepEqual(restartDef.inputSchema.required, ['note'], 'note must be a required parameter');
-  reply = await rpc('tools/call', { name: 'power_reload_page', arguments: {} });
+  const reloadDef = reply.result.tools.find(t => t.name === 'power_reload_page');
+  assert.deepEqual(reloadDef.inputSchema.required, ['note'], 'reload note must be a required parameter');
+  reply = await rpc('tools/call', { name: 'power_reload_page', arguments: { note: 'integration test reload' } });
   assert.equal(reply.result.isError, false);
   assert.equal(JSON.parse(reply.result.content[0].text).action, 'reload_page');
+
+  // power_reload_page without note must be rejected too.
+  reply = await rpc('tools/call', { name: 'power_reload_page', arguments: {} });
+  assert.equal(reply.result.isError, true);
+  const missingReloadNote = JSON.parse(reply.result.content[0].text);
+  assert.equal(missingReloadNote.ok, false);
+  assert.ok(/note is required/.test(missingReloadNote.error));
 
   // power_restart without note must be rejected BEFORE any power action runs.
   reply = await rpc('tools/call', { name: 'power_restart', arguments: {} });
