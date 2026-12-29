@@ -46,6 +46,21 @@ dsh plugin --profile web add /path/to/dsh-power-menu
 
 ---
 
+## MCP 工具与外部 AI
+
+设置面板新增 **「电源 MCP」** 分区。只有一个 **MCP 总开关**，本 DSH 与外部 AI 共用同一个只监听 `127.0.0.1` 的 Streamable HTTP MCP server：
+
+- **MCP 总开关**：控制上述 HTTP MCP server（默认端口 `48291`，可改端口、生成/重置 Bearer token）。关闭后两条路径同时停用。
+- **外部 AI**：设置页给出可直接复制的 `mcpServers` JSON 配置（URL + Bearer token）。
+- **添加到本机 DSH**：把同一个 HTTP MCP 快捷添加为 DSH 的 MCP 连接，可选「全局」（写入 profile 的 `mcp-server-dsh_power_menu` 行，可在 DSH「连接」中手动关闭/移除）或「指定工作区」（下拉列出当前打开的工作区，运行时注册该 MCP 并仅对已添加工作区的会话开放工具）；已添加的全局/工作区绑定都可在设置页逐项移除。
+- **工具**：`power_restart` / `power_shutdown` / `power_reload_page` 三个工具。
+  - `power_restart` 必填参数 `note`：调用方必须写明重启理由或事由，缺省/空白会被拒绝；成功后该内容作为重启通知里的「遗留的话」。由本 DSH 会话发起的重启会先记下 `sessionId` 与 `note`，重启成功后自动向原会话投递「重启成功 ✅」通知并附带遗留内容；UI 按钮、外部 AI 发起的重启不投递。
+- **调用历史**：记录每次工具调用的时间、来源（本 DSH / 外部 MCP / UI）、工具名、会话、遗留的话与结果，支持按工具筛选与清空，最多保留最近 200 条。日志在动作执行前原子追加落盘，重启/关闭不会丢最后一条。
+
+配置文件同在 `$DSH_HOME/dsh-power-menu.json`，`mcp.enabled` / `mcp.port` / `mcp.token` 存总开关与服务参数，`mcp.bindings` 存全局与工作区绑定（旧版 `mcp.local` / `mcp.external` 会自动迁移到新的单开关配置）。
+
+---
+
 ## 开发 / 测试
 
 ```bash

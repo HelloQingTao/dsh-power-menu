@@ -38,9 +38,11 @@
 //     node; that flag is stripped from the child env so the relaunch starts the
 //     real GUI.
 
-import { appendFileSync, readFileSync, rmSync } from 'node:fs';
+import { appendFileSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { access, constants as fsConstants, copyFile, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,8 +58,23 @@ export const inject = [];
 
 export const API_PREFIX = '/api/dsh-power-menu';
 export const MAX_BODY_BYTES = 16 * 1024;
+export const DEFAULT_MCP_PORT = 48291;
+export const MCP_TOOL_NAMES = ['power_restart', 'power_shutdown', 'power_reload_page'];
+export const MCP_SERVER_NAME = 'dsh_power_menu';
+export const MCP_SERVER_ROW_ID = `mcp-server-${MCP_SERVER_NAME}`;
+const MCP_DSH_TOOL_NAMES = MCP_TOOL_NAMES.flatMap(tool => [
+  `mcp__${MCP_SERVER_NAME}__${tool}`,
+  `mcp__dsh-power-menu__${tool}`,
+]);
 const FILE_NAME = 'dsh-power-menu.json';
 const SCHEMA_VERSION = 1;
+const PENDING_FILE = 'dsh-power-menu.pending.json';
+const HISTORY_FILE = 'dsh-power-menu.tool-history.jsonl';
+const MAX_HISTORY = 200;
+const MAX_HISTORY_BYTES = 2 * 1024 * 1024;
+const PENDING_TTL_MS = 10 * 60 * 1000;
+const MCP_BODY_CAP = 256 * 1024;
+const DEFAULT_NOTE = '请继续重启前未完成的任务';
 
 const LOOPBACK_ADDRESSES = ['127.0.0.1', '::1', '::ffff:127.0.0.1'];
 const LOOPBACK_HOSTNAMES = ['127.0.0.1', 'localhost', '::1'];
@@ -66,6 +83,8 @@ const ENDPOINTS = [
   { path: '/state', methods: ['GET'] },
   { path: '/config', methods: ['PUT'] },
   { path: '/action', methods: ['POST'] },
+  { path: '/mcp-binding', methods: ['POST'] },
+  { path: '/history', methods: ['GET', 'DELETE'] },
 ];
 
 const HELPER_PATH = fileURLToPath(new URL('./relaunch-helper.cjs', import.meta.url));
@@ -207,6 +226,49 @@ export function normalizeConfig(raw) {
   if (isRecord(raw) && typeof raw.showPowerButton === 'boolean') {
     out.showPowerButton = raw.showPowerButton;
   }
+  const mcp = isRecord(raw) && isRecord(raw.mcp) ? raw.mcp : {};
+  const external = isRecord(mcp.external) ? mcp.external : {};
+  const portCandidate = Number.isInteger(mcp.port) ? mcp.port : external.port;
+  const port =
+    Number.isInteger(portCandidate) && portCandidate >= 1024 && portCandidate <= 65535
+      ? portCandidate
+      : DEFAULT_MCP_PORT;
+  const bindings = isRecord(mcp.bindings) ? mcp.bindings : {};
+  const workspaces = [];
+  if (Array.isArray(bindings.workspaces)) {
+    const seen = new Set();
+    for (const item of bindings.workspaces) {
+      if (!isRecord(item) || typeof item.id !== 'string' || item.id === '') continue;
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      workspaces.push({
+        id: item.id,
+        title: typeof item.title === 'string' ? item.title : item.id,
+        path: typeof item.path === 'string' ? item.path : '',
+      });
+      if (workspaces.length >= 50) break;
+    }
+  }
+  // Migrate from the old local/external split: local tools become the single
+  // HTTP MCP master switch; old scope is NOT auto-added as a DSH connector.
+  const legacyEnabled = isRecord(mcp.local) && typeof mcp.local.enabled === 'boolean'
+    ? mcp.local.enabled
+    : true;
+  const legacyToken =
+    typeof mcp.token === 'string' && mcp.token.length >= 16
+      ? mcp.token
+      : typeof external.token === 'string' && external.token.length >= 16
+        ? external.token
+        : '';
+  out.mcp = {
+    enabled: typeof mcp.enabled === 'boolean' ? mcp.enabled : legacyEnabled,
+    port,
+    token: legacyToken,
+    bindings: {
+      global: bindings.global === true,
+      workspaces,
+    },
+  };
   return out;
 }
 
@@ -789,20 +851,396 @@ function readBody(req, cap) {
   });
 }
 
-async function stateBody(store, controller) {
+// ---------------------------------------------------------------------------
+// MCP core: durable pending notification, tool history, shared tool execution
+// ---------------------------------------------------------------------------
+
+const MCP_TOOL_DEFS = [
+  {
+    name: 'power_restart',
+    description: '重启 DeepSeek Harness。note 必填：写明本次重启的理由或事由，成功后作为重启通知里的「遗留的话」。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        note: {
+          type: 'string',
+          description: '重启理由或事由（必填），成功后作为重启通知里的「遗留的话」',
+          minLength: 1,
+        },
+      },
+      required: ['note'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'power_shutdown',
+    description: '关闭 DeepSeek Harness。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'power_reload_page',
+    description: '重新加载 DeepSeek Harness 的 Web 页面。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+];
+
+function atomicWriteSync(path, text) {
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmp, text, 'utf8');
+  renameSync(tmp, path);
+}
+
+function appendHistory(home, entry) {
+  try {
+    const path = join(home, HISTORY_FILE);
+    // Append BEFORE executing the action: a restart/shutdown kills the process,
+    // so anything written afterwards would be lost.
+    appendFileSync(path, `${JSON.stringify(entry)}\n`, 'utf8');
+    const cap = MAX_HISTORY * 1024; // ~1KB/entry headroom for pruning
+    let size = 0;
+    try {
+      size = statSync(path).size;
+    } catch {
+      /* ignore */
+    }
+    if (size > cap || size > MAX_HISTORY_BYTES) {
+      const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean);
+      atomicWriteSync(path, `${lines.slice(-MAX_HISTORY).join('\n')}\n`);
+    }
+  } catch {
+    /* history must never break a power action */
+  }
+}
+
+function readHistory(home, limit = MAX_HISTORY) {
+  try {
+    const path = join(home, HISTORY_FILE);
+    const lines = readFileSync(path, 'utf8').split('\n').filter(Boolean);
+    const take = Number.isInteger(limit) && limit > 0 ? Math.min(limit, MAX_HISTORY) : MAX_HISTORY;
+    const items = [];
+    for (let i = lines.length - 1; i >= 0 && items.length < take; --i) {
+      try {
+        const parsed = JSON.parse(lines[i]);
+        if (isRecord(parsed)) items.push(parsed);
+      } catch {
+        /* skip corrupt line */
+      }
+    }
+    return items;
+  } catch {
+    return [];
+  }
+}
+
+function clearHistory(home) {
+  try {
+    rmSync(join(home, HISTORY_FILE), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+function writePending(home, record) {
+  try {
+    atomicWriteSync(join(home, PENDING_FILE), JSON.stringify(record));
+  } catch (e) {
+    powerLog(`failed to write pending restart: ${describe(e)}`);
+  }
+}
+
+function readPending(home) {
+  try {
+    const parsed = JSON.parse(readFileSync(join(home, PENDING_FILE), 'utf8'));
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function clearPending(home) {
+  try {
+    rmSync(join(home, PENDING_FILE), { force: true });
+  } catch {
+    /* ignore */
+  }
+}
+
+async function deliverPendingRestart(ctx) {
+  const home = resolveHome();
+  const pending = readPending(home);
+  if (!pending) return;
+  clearPending(home);
+  const sessionId = typeof pending.sessionId === 'string' ? pending.sessionId : '';
+  const oldPid = Number(pending.oldPid);
+  const startedAt = Number(pending.startedAt);
+  if (!sessionId || oldPid === process.pid) return;
+  if (!Number.isFinite(startedAt) || Date.now() - startedAt > PENDING_TTL_MS) return;
+  const schedule = ctx.get?.('schedule');
+  if (!schedule || typeof schedule.create !== 'function') {
+    powerLog('pending restart found but schedule service unavailable');
+    return;
+  }
+  const note =
+    typeof pending.note === 'string' && pending.note.trim() !== '' ? pending.note.trim() : DEFAULT_NOTE;
+  const prompt = `✅ 重启成功（旧进程 ${oldPid} → 新进程 ${process.pid}）\n\n遗留的话：${note}\n\n请继续重启前未完成的任务。`;
+  try {
+    await schedule.create({
+      title: '重启成功通知',
+      prompt,
+      timing: { kind: 'after', after_seconds: 3 },
+      target: { kind: 'session', sessionId },
+    });
+    powerLog(`delivered restart notification to session ${sessionId}`);
+  } catch (e) {
+    powerLog(`failed to deliver restart notification: ${describe(e)}`);
+  }
+}
+
+async function executePowerTool(name, args, { store, controller, runtime, source, sessionId }) {
+  if (!MCP_TOOL_NAMES.includes(name)) {
+    return { ok: false, error: `unknown tool: ${name}` };
+  }
+  // note is REQUIRED for power_restart: the caller must state the reason for
+  // restarting. Reject before touching history or the controller.
+  if (name === 'power_restart') {
+    if (typeof args?.note !== 'string' || args.note.trim() === '') {
+      return {
+        ok: false,
+        error: 'note is required: 请写明重启理由或事由',
+      };
+    }
+  }
+  const note = name === 'power_restart' ? args.note.trim() : '';
+  // History is written BEFORE the power action so restart/shutdown cannot lose it.
+  appendHistory(store.home, {
+    ts: new Date().toISOString(),
+    source,
+    tool: name,
+    ...(sessionId ? { sessionId } : {}),
+    ...(name === 'power_restart' ? { note } : {}),
+    result: 'ok',
+  });
+  if (name === 'power_reload_page') {
+    runtime.reloadNonce = (runtime.reloadNonce || 0) + 1;
+    return { ok: true, action: 'reload_page', nonce: runtime.reloadNonce };
+  }
+  if (name === 'power_restart') {
+    // Only an in-host DSH agent tool call carries its own sessionId. External AI
+    // and UI button restarts intentionally do not register a notification.
+    if (source === 'dsh-agent' && sessionId) {
+      writePending(store.home, {
+        sessionId,
+        oldPid: process.pid,
+        note,
+        startedAt: Date.now(),
+      });
+    }
+    const result = await controller.restart();
+    if (result && result.ok === false) {
+      clearPending(store.home);
+      return { ok: false, action: 'restart', error: result.error || 'restart failed' };
+    }
+    return { ok: true, action: 'restart', platform: controller.platform };
+  }
+  const result = await controller.shutdown();
+  if (result && result.ok === false) {
+    return { ok: false, action: 'shutdown', error: result.error || 'shutdown failed' };
+  }
+  return { ok: true, action: 'shutdown', platform: controller.platform };
+}
+
+// ---------------------------------------------------------------------------
+// External AI: loopback Streamable HTTP MCP server (POST /mcp, JSON-RPC 2.0)
+// ---------------------------------------------------------------------------
+
+function createMcpRpcHandler({ store, controller, runtime, token }) {
+  return async function handleMcp(req, res) {
+    if (!isLoopbackRequest(req)) {
+      fail(res, 403, 'refused: loopback requests only');
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      fail(res, 401, 'unauthorized: invalid MCP token');
+      return;
+    }
+    let url;
+    try {
+      url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    } catch {
+      fail(res, 400, 'malformed request URL');
+      return;
+    }
+    if (url.pathname !== '/mcp') {
+      fail(res, 404, `unknown endpoint ${url.pathname}`);
+      return;
+    }
+    const method = (req.method ?? 'GET').toUpperCase();
+    if (method !== 'POST') {
+      fail(res, 405, 'POST required');
+      return;
+    }
+    const body = await readBody(req, MCP_BODY_CAP);
+    if (body === null) {
+      fail(res, 413, 'request body too large');
+      return;
+    }
+    let msg;
+    try {
+      msg = JSON.parse(body);
+    } catch {
+      respondJson(res, 200, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    const id = isRecord(msg) && msg.id !== undefined ? msg.id : null;
+    const result = (value) => respondJson(res, 200, { jsonrpc: '2.0', id, result: value });
+    const rpcError = (code, message) =>
+      respondJson(res, 200, { jsonrpc: '2.0', id, error: { code, message } });
+    if (!isRecord(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      rpcError(-32600, 'Invalid Request');
+      return;
+    }
+    if (id === null) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    switch (msg.method) {
+      case 'initialize':
+        result({
+          protocolVersion:
+            typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '2025-03-26',
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'dsh-power-menu', version: '0.3.0' },
+        });
+        return;
+      case 'ping':
+        result({});
+        return;
+      case 'tools/list':
+        result({ tools: MCP_TOOL_DEFS });
+        return;
+      case 'resources/list':
+        result({ resources: [] });
+        return;
+      case 'prompts/list':
+        result({ prompts: [] });
+        return;
+      case 'tools/call': {
+        const name = msg.params?.name;
+        if (!MCP_TOOL_NAMES.includes(name)) {
+          rpcError(-32602, `Unknown tool: ${String(name)}`);
+          return;
+        }
+        const args = isRecord(msg.params?.arguments) ? msg.params.arguments : {};
+        try {
+          const outcome = await executePowerTool(name, args, {
+            store,
+            controller,
+            runtime,
+            source: 'external-mcp',
+            sessionId: undefined,
+          });
+          result({
+            content: [{ type: 'text', text: JSON.stringify(outcome) }],
+            isError: outcome.ok === false,
+          });
+        } catch (e) {
+          result({ content: [{ type: 'text', text: JSON.stringify({ ok: false, error: describe(e) }) }], isError: true });
+        }
+        return;
+      }
+      default:
+        rpcError(-32601, `Method not found: ${msg.method}`);
+    }
+  };
+}
+
+function closeServer(server) {
+  return new Promise(resolvePromise => {
+    try {
+      server.close(() => resolvePromise());
+    } catch {
+      resolvePromise();
+    }
+  });
+}
+
+async function readConnectorSnapshot(ctx) {
+  const connectors = ctx?.get?.('connectors');
+  if (!connectors || typeof connectors.watchServers !== 'function') return undefined;
+  const abort = new AbortController();
+  try {
+    for await (const list of connectors.watchServers(abort.signal)) {
+      abort.abort();
+      return list && list.available ? list : undefined;
+    }
+  } catch {
+    /* connectors service unavailable */
+  }
+  return undefined;
+}
+
+function findConnectorRow(list) {
+  return list?.servers?.find(s => s.id === MCP_SERVER_ROW_ID || s.name === MCP_SERVER_NAME);
+}
+
+function listWorkspaces(ctx) {
+  // Property access on a cordis context throws "without inject" unless the
+  // service is declared; ctx.get() is always allowed (null when missing).
+  const registry = ctx?.get?.('workspaceRegistry');
+  if (!registry || typeof registry.list !== 'function') return [];
+  return registry.list().map(ws => ({
+    id: ws.id,
+    title: ws.title,
+    path: typeof registry.environments?.mainDirectory === 'function'
+      ? registry.environments.mainDirectory(ws.defaultEnvironmentId) || ''
+      : '',
+  }));
+}
+
+async function stateBody(store, controller, runtime = {}, ctx) {
   const read = await store.read();
+  const cfg = read.config;
+  const connectors = await readConnectorSnapshot(ctx);
+  const row = findConnectorRow(connectors);
   return {
-    config: read.config,
+    config: cfg,
     platform: controller.platform,
     capability: controller.capability(),
     health: store.health(),
     // Instance identity: lets the client tell a genuinely new process apart from
     // the old one still finishing its graceful exit during a restart.
     pid: process.pid,
+    reloadNonce: runtime.reloadNonce || 0,
+    mcpStatus: {
+      enabled: cfg.mcp.enabled,
+      listening: Boolean(runtime.mcpServer && runtime.mcpServer.listening),
+      port: cfg.mcp.port,
+      tokenConfigured: cfg.mcp.token.length >= 16,
+      error: runtime.mcpError,
+      url: runtime.mcpServer
+        ? `http://127.0.0.1:${runtime.mcpPort}/mcp`
+        : undefined,
+      tools: MCP_TOOL_NAMES,
+      serverName: MCP_SERVER_NAME,
+      connectorsAvailable: connectors?.available === true,
+      dshRow: row
+        ? {
+            id: row.id,
+            name: row.name,
+            state: row.state,
+            enabled: row.state === 'on',
+            error: row.state === 'failed' ? row.error : undefined,
+            inherited: row.inherited,
+          }
+        : null,
+      bindings: cfg.mcp.bindings,
+    },
+    workspaces: listWorkspaces(ctx),
   };
 }
 
-export function createApiHandler(store, controller) {
+export function createApiHandler(store, controller, runtime = {}, ctx) {
   return async function handle(req, res) {
     if (!isLoopbackRequest(req)) {
       fail(res, 403, 'refused: this endpoint answers loopback requests only');
@@ -833,7 +1271,7 @@ export function createApiHandler(store, controller) {
     }
 
     if (pathname === '/state' && method === 'GET') {
-      respondJson(res, 200, await stateBody(store, controller));
+      respondJson(res, 200, await stateBody(store, controller, runtime, ctx));
       return;
     }
 
@@ -853,11 +1291,83 @@ export function createApiHandler(store, controller) {
       const incoming = isRecord(parsed) && isRecord(parsed.config) ? parsed.config : parsed;
       try {
         await store.write(incoming);
+        if (typeof runtime.onConfigChange === 'function') await runtime.onConfigChange();
       } catch (e) {
         fail(res, 500, describe(e));
         return;
       }
-      respondJson(res, 200, await stateBody(store, controller));
+      respondJson(res, 200, await stateBody(store, controller, runtime, ctx));
+      return;
+    }
+
+    // POST /mcp-binding — add/remove a DSH global or workspace MCP binding.
+    if (pathname === '/mcp-binding' && method === 'POST') {
+      const body = await readBody(req, MAX_BODY_BYTES);
+      if (body === null) {
+        fail(res, 413, `request body exceeds ${MAX_BODY_BYTES} bytes`);
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        fail(res, 400, 'request body is not valid JSON');
+        return;
+      }
+      const { action, scope, workspaceId, title, path: workspacePath } = isRecord(parsed) ? parsed : {};
+      const cfg = (await store.read()).config;
+      const bindings = {
+        global: cfg.mcp.bindings.global,
+        workspaces: cfg.mcp.bindings.workspaces.map(w => ({ ...w })),
+      };
+      if (action === 'add' && scope === 'global') {
+        bindings.global = true;
+      } else if (action === 'remove' && scope === 'global') {
+        bindings.global = false;
+      } else if ((action === 'add' || action === 'remove') && scope === 'workspace') {
+        if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
+          fail(res, 400, 'workspaceId is required');
+          return;
+        }
+        if (action === 'add') {
+          const known = listWorkspaces(ctx).find(w => w.id === workspaceId);
+          if (!known) {
+            fail(res, 404, `unknown workspace ${workspaceId}`);
+            return;
+          }
+          if (!bindings.workspaces.some(w => w.id === workspaceId)) {
+            bindings.workspaces.push({
+              id: workspaceId,
+              title: typeof title === 'string' && title.trim() !== '' ? title : known.title,
+              path: typeof workspacePath === 'string' && workspacePath !== '' ? workspacePath : known.path,
+            });
+          }
+        } else {
+          bindings.workspaces = bindings.workspaces.filter(w => w.id !== workspaceId);
+        }
+      } else {
+        fail(res, 400, 'invalid binding action or scope');
+        return;
+      }
+      try {
+        await store.write({ ...cfg, mcp: { ...cfg.mcp, bindings } });
+        if (typeof runtime.onConfigChange === 'function') await runtime.onConfigChange();
+      } catch (e) {
+        fail(res, 500, describe(e));
+        return;
+      }
+      respondJson(res, 200, await stateBody(store, controller, runtime, ctx));
+      return;
+    }
+
+    if (pathname === '/history' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit'));
+      respondJson(res, 200, { items: readHistory(store.home, Number.isFinite(limit) ? limit : MAX_HISTORY) });
+      return;
+    }
+    if (pathname === '/history' && method === 'DELETE') {
+      clearHistory(store.home);
+      respondJson(res, 200, { ok: true });
       return;
     }
 
@@ -912,7 +1422,175 @@ export const ROUTE_REGISTRATION = { kind: 'prefix', path: API_PREFIX };
 export function apply(ctx, config) {
   const store = new ConfigStore({ home: config?.home });
   const controller = createPowerController(ctx);
-  const handler = createApiHandler(store, controller);
+  const runtime = {
+    reloadNonce: 0,
+    mcpServer: null,
+    mcpPort: 0,
+    mcpToken: '',
+    mcpError: undefined,
+    mcpUnregister: null,
+    toolDisposers: [],
+    restrictionDisposers: new Map(),
+  };
+
+  const currentConfig = async () => (await store.read()).config;
+
+  const agentAllowed = (agent, cfg) => {
+    if (!cfg.mcp.enabled) return false;
+    const { global, workspaces } = cfg.mcp.bindings;
+    if (global) return true;
+    if (workspaces.length === 0) return false;
+    const agentId = agent?.id;
+    if (!agentId) return false;
+    const ws = ctx.get?.('workspaceRegistry')?.resolveBySession?.(agentId);
+    if (!ws) return false;
+    return workspaces.some(b => b.id === ws.id);
+  };
+
+  const applyRestrictions = (agent, cfg) => {
+    const agentId = agent?.id;
+    const agentCtx = agent?.ctx;
+    if (!agentId || !agentCtx || typeof agentCtx.tools?.restrict !== 'function') return;
+    const deny = !agentAllowed(agent, cfg);
+    const previous = runtime.restrictionDisposers.get(agentId);
+    if (!deny) {
+      if (previous) {
+        runtime.restrictionDisposers.delete(agentId);
+        try { previous(); } catch { /* ignore */ }
+      }
+      return;
+    }
+    if (previous) return;
+    try {
+      const disposer = agentCtx.tools.restrict({ deny: MCP_DSH_TOOL_NAMES });
+      runtime.restrictionDisposers.set(agentId, disposer);
+    } catch (e) {
+      powerLog(`failed to restrict tools on agent ${agentId}: ${describe(e)}`);
+    }
+  };
+
+  const refreshRestrictions = async (cfg) => {
+    const agents = ctx.get?.('agents');
+    if (!agents || typeof agents.list !== 'function') return;
+    for (const agent of agents.list()) applyRestrictions(agent, cfg);
+  };
+
+  const syncMcpServer = async (cfg) => {
+    let { enabled, port, token } = cfg.mcp;
+    if (enabled && !token) {
+      token = randomBytes(24).toString('hex');
+      await store.write({ ...cfg, mcp: { ...cfg.mcp, token } });
+      cfg = { ...cfg, mcp: { ...cfg.mcp, token } };
+    }
+    if (runtime.mcpServer && (!enabled || runtime.mcpPort !== port || runtime.mcpToken !== token)) {
+      await closeServer(runtime.mcpServer);
+      runtime.mcpServer = null;
+      runtime.mcpError = undefined;
+    }
+    if (enabled && !runtime.mcpServer) {
+      const server = createServer(
+        createMcpRpcHandler({ store, controller, runtime, token }),
+      );
+      try {
+        await new Promise((resolvePromise, reject) => {
+          server.once('error', reject);
+          server.listen(port, '127.0.0.1', () => {
+            server.removeListener('error', reject);
+            resolvePromise();
+          });
+        });
+        runtime.mcpServer = server;
+        runtime.mcpPort = port;
+        runtime.mcpToken = token;
+        runtime.mcpError = undefined;
+        powerLog(`external MCP server listening on 127.0.0.1:${port}/mcp`);
+      } catch (e) {
+        runtime.mcpError = describe(e);
+        powerLog(`external MCP server bind failed on ${port}: ${runtime.mcpError}`);
+      }
+    }
+    return cfg;
+  };
+
+  const syncDshConnector = async (cfg) => {
+    const connectors = ctx.get?.('connectors');
+    if (!connectors || typeof connectors.saveServer !== 'function') return;
+    const list = await readConnectorSnapshot(ctx);
+    if (!list) return;
+    const row = findConnectorRow(list);
+    const editableRow = row && !row.inherited ? row : undefined;
+    const url = `http://127.0.0.1:${cfg.mcp.port}/mcp`;
+    const want = cfg.mcp.enabled && cfg.mcp.bindings.global;
+    try {
+      if (!want) {
+        if (editableRow) await connectors.removeServer(editableRow.id, list.revision);
+        return;
+      }
+      if (editableRow && editableRow.raw?.url === url) return;
+      await connectors.saveServer(
+        {
+          name: MCP_SERVER_NAME,
+          transport: 'streamable-http',
+          url,
+          headers: [],
+          command: '',
+          args: [],
+          env: [],
+          cwd: '',
+          auth: 'token',
+          token: cfg.mcp.token,
+          tokenRef: undefined,
+          clientId: '',
+          scope: '',
+        },
+        list.revision,
+        editableRow?.id,
+      );
+      powerLog(`DSH global MCP connector saved: ${MCP_SERVER_ROW_ID}`);
+    } catch (e) {
+      powerLog(`DSH global MCP connector sync failed: ${describe(e)}`);
+    }
+  };
+
+  const syncRuntimeRegistration = async (cfg) => {
+    if (runtime.mcpUnregister) {
+      try { runtime.mcpUnregister(); } catch { /* ignore */ }
+      runtime.mcpUnregister = null;
+    }
+    if (!cfg.mcp.enabled || cfg.mcp.bindings.global || cfg.mcp.bindings.workspaces.length === 0) return;
+    const manager = ctx.get?.('mcpManager');
+    if (!manager || typeof manager.register !== 'function') return;
+    try {
+      runtime.mcpUnregister = manager.register(MCP_SERVER_NAME, {
+        transport: 'streamable-http',
+        url: `http://127.0.0.1:${cfg.mcp.port}/mcp`,
+        headers: { Authorization: `Bearer ${cfg.mcp.token}` },
+      });
+      powerLog(`DSH runtime MCP registered for workspace bindings: ${MCP_SERVER_NAME}`);
+    } catch (e) {
+      powerLog(`DSH runtime MCP register failed: ${describe(e)}`);
+    }
+  };
+
+  const syncOnce = async () => {
+    let cfg = await currentConfig();
+    cfg = await syncMcpServer(cfg);
+    await Promise.all([
+      syncDshConnector(cfg),
+      syncRuntimeRegistration(cfg),
+    ]);
+    refreshRestrictions(cfg);
+  };
+  // Serialize config-driven syncs: startup and a rapid UI PUT can otherwise
+  // interleave and leave the listener on a stale port.
+  let syncChain = Promise.resolve();
+  const syncAll = () => {
+    syncChain = syncChain.then(syncOnce, syncOnce);
+    return syncChain;
+  };
+
+  runtime.onConfigChange = syncAll;
+  const handler = createApiHandler(store, controller, runtime, ctx);
 
   ctx.inject(['webServer'], webCtx => {
     const webServer = webCtx.reflect.get('webServer');
@@ -921,6 +1599,34 @@ export function apply(ctx, config) {
       'dsh-power-menu: loopback api route',
     );
   });
+
+  ctx.inject(['tools'], toolCtx => {
+    toolCtx.effect(() => void currentConfig().then(refreshRestrictions), 'dsh-power-menu: workspace restrictions');
+  });
+
+  ctx.effect(() => {
+    const offCreated = ctx.on('agent/created', ({ payload }) => {
+      void currentConfig().then(cfg => applyRestrictions(payload?.agent, cfg));
+    });
+    void (async () => {
+      try {
+        await deliverPendingRestart(ctx);
+      } catch (e) {
+        powerLog(`pending restart delivery failed: ${describe(e)}`);
+      }
+      await syncAll();
+    })();
+    return () => {
+      offCreated?.();
+      if (runtime.mcpServer) void closeServer(runtime.mcpServer);
+      if (runtime.mcpUnregister) {
+        try { runtime.mcpUnregister(); } catch { /* ignore */ }
+      }
+      for (const disposer of runtime.restrictionDisposers.values()) {
+        try { disposer(); } catch { /* ignore */ }
+      }
+    };
+  }, 'dsh-power-menu: mcp lifecycle');
 }
 
 /** Exposed for tests: whether the detached helper file actually ships. */

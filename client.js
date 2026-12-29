@@ -66,6 +66,46 @@ window.__ModuleLoader__.load({
         settingsTitle: '显示电源选项',
         settingsDesc: '在设置面板右上角显示「电源」按钮（重载 / 重启 / 关闭）。',
         switchAria: '显示电源选项',
+        mcpSlotLabel: '电源 MCP',
+        mcpSectionTitle: '电源 MCP 与工具',
+        masterTitle: 'MCP Service',
+        connTitle: 'MCP 连接与配置',
+        dshTitle: '添加到本机 DSH',
+        toolsLabel: '可用工具',
+        toolRestartDesc: '重启整个应用',
+        toolShutdownDesc: '关闭整个应用',
+        toolReloadDesc: '重载当前页面',
+        addBinding: '添加',
+        removeBinding: '移除',
+        bindingGlobal: '已添加到全局',
+        bindingNone: '尚未添加到本机 DSH',
+        dshRowOn: '连接已启用',
+        dshRowOff: '连接已关闭',
+        dshRowFailed: '连接启动失败',
+        portLabel: '端口',
+        tokenLabel: '访问令牌',
+        regenerateToken: '重新生成',
+        configLabel: '外部 AI 配置（MCP JSON）',
+        copy: '复制',
+        copied: '已复制',
+        mcpRunning: '运行中',
+        mcpStopped: '未启动',
+        mcpError: '启动失败：',
+        historyTitle: '调用历史',
+        historyCount: '条调用记录',
+        historyEmpty: '暂无调用记录',
+        historyClear: '清空历史',
+        historyTime: '时间',
+        historySource: '来源',
+        historyTool: '工具',
+        historyScope: '作用范围',
+        historyNote: '遗留的话',
+        historyResult: '结果',
+        sourceAgent: '本 DSH AI',
+        sourceExternal: '外部 MCP',
+        sourceUi: '界面按钮',
+        filterAll: '全部',
+        saveError: '保存失败：',
       },
       en: {
         button: 'Power',
@@ -100,6 +140,46 @@ window.__ModuleLoader__.load({
         settingsTitle: 'Show power options',
         settingsDesc: 'Show the “Power” button (refresh / restart / shut down) in the settings header.',
         switchAria: 'Show power options',
+        mcpSlotLabel: 'Power MCP',
+        mcpSectionTitle: 'Power MCP & tools',
+        masterTitle: 'MCP Service',
+        connTitle: 'MCP connections & config',
+        dshTitle: 'Add to this DSH',
+        toolsLabel: 'Available tools',
+        toolRestartDesc: 'Restart the whole app',
+        toolShutdownDesc: 'Quit the whole app',
+        toolReloadDesc: 'Reload this page',
+        addBinding: 'Add',
+        removeBinding: 'Remove',
+        bindingGlobal: 'Added globally',
+        bindingNone: 'Not added to this DSH yet',
+        dshRowOn: 'Connection on',
+        dshRowOff: 'Connection off',
+        dshRowFailed: 'Connection failed',
+        portLabel: 'Port',
+        tokenLabel: 'Access token',
+        regenerateToken: 'Regenerate',
+        configLabel: 'External AI MCP config (JSON)',
+        copy: 'Copy',
+        copied: 'Copied',
+        mcpRunning: 'Running',
+        mcpStopped: 'Stopped',
+        mcpError: 'Start failed: ',
+        historyTitle: 'Call history',
+        historyCount: 'calls recorded',
+        historyEmpty: 'No calls yet',
+        historyClear: 'Clear history',
+        historyTime: 'Time',
+        historySource: 'Source',
+        historyTool: 'Tool',
+        historyScope: 'Scope',
+        historyNote: 'Note',
+        historyResult: 'Result',
+        sourceAgent: 'In-DSH AI',
+        sourceExternal: 'External MCP',
+        sourceUi: 'UI button',
+        filterAll: 'All',
+        saveError: 'Save failed: ',
       },
     };
 
@@ -141,7 +221,7 @@ window.__ModuleLoader__.load({
     }
 
     // ------------------------------------------------------------------
-    // Shared state store: { showPowerButton, platform, capability, loaded }
+    // Shared state store
     // ------------------------------------------------------------------
     const state = {
       showPowerButton: true,
@@ -149,6 +229,10 @@ window.__ModuleLoader__.load({
       capability: { restart: true, shutdown: true },
       pid: undefined,
       loaded: false,
+      config: undefined,
+      mcpStatus: undefined,
+      reloadNonce: 0,
+      history: [],
     };
     const subs = new Set();
     function getState() {
@@ -210,6 +294,25 @@ window.__ModuleLoader__.load({
         if (!res.ok) throw new Error('HTTP ' + res.status);
         return res.json();
       },
+      async postBinding(payload) {
+        const res = await fetch(API_BASE + '/mcp-binding', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
+      async getHistory() {
+        const res = await fetch(API_BASE + '/history', { headers: { accept: 'application/json' } });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
+      async clearHistory() {
+        const res = await fetch(API_BASE + '/history', { method: 'DELETE' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
     };
 
     async function refreshState() {
@@ -220,10 +323,23 @@ window.__ModuleLoader__.load({
           platform: data.platform || 'web',
           capability: data.capability || { restart: true, shutdown: true },
           pid: typeof data.pid === 'number' ? data.pid : undefined,
+          config: data.config,
+          mcpStatus: data.mcpStatus,
+          workspaces: Array.isArray(data.workspaces) ? data.workspaces : [],
+          reloadNonce: typeof data.reloadNonce === 'number' ? data.reloadNonce : 0,
           loaded: true,
         });
       } catch {
         setState({ loaded: true });
+      }
+    }
+
+    async function refreshHistory() {
+      try {
+        const data = await API.getHistory();
+        setState({ history: Array.isArray(data.items) ? data.items : [] });
+      } catch {
+        /* history is best-effort */
       }
     }
 
@@ -238,6 +354,8 @@ window.__ModuleLoader__.load({
 .dpm-btn:hover{background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12))}
 .dpm-btn[aria-expanded="true"]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12))}
 .dpm-btn svg{width:15px;height:15px;display:block;flex:none}
+.dpm-btn-icon{display:inline-flex;align-items:center;justify-content:center;color:var(--dsw-alias-brand-primary, #4f7cf7)}
+.dpm-btn-icon svg{width:15px;height:15px;display:block;flex:none}
 
 .dpm-menu{position:fixed;z-index:1100;min-width:208px;max-width:320px;
   border-radius:var(--dsw-radius-lg, 16px);isolation:isolate;overflow:hidden;
@@ -307,21 +425,160 @@ window.__ModuleLoader__.load({
 .dpm-switch-thumb{position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;
   background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.25);transition:transform .18s}
 .dpm-switch[aria-checked="true"] .dpm-switch-thumb{transform:translateX(16px)}
+
+.dpm-mcp{
+  box-sizing:border-box;display:flex;flex-direction:column;gap:14px;width:100%;max-width:900px;
+  color:var(--dpm-fg);font-family:inherit;font-size:13px;
+  --dpm-fg:var(--dsw-alias-label-primary, #1f2430);
+  --dpm-muted:var(--dsw-alias-label-secondary, #8a8798);
+  --dpm-accent:var(--dsw-alias-brand-primary, #4f7cf7);
+  --dpm-ok:var(--dsw-alias-state-success-primary, #3a9e5f);
+  --dpm-err:var(--dsw-alias-state-error-primary, #e5484d);
+  --dpm-stroke:color-mix(in srgb, var(--dpm-fg) 15%, transparent);
+  --dpm-stroke-soft:color-mix(in srgb, var(--dpm-fg) 8%, transparent);
+  --dpm-surface:color-mix(in srgb, var(--dpm-fg) 4%, var(--dsw-alias-bg-layer-1, transparent));
+  --dpm-surface-2:color-mix(in srgb, var(--dpm-fg) 7%, var(--dsw-alias-bg-layer-1, transparent));
+  --dpm-hover:var(--dsw-alias-interactive-bg-hover, color-mix(in srgb, var(--dpm-fg) 8%, transparent));
+}
+.dpm-hero{display:flex;align-items:flex-start;gap:14px;padding:16px 18px;border-radius:14px;
+  border:1px solid var(--dpm-stroke);
+  background:linear-gradient(135deg, color-mix(in srgb, var(--dpm-accent) 12%, var(--dpm-surface)), var(--dpm-surface))}
+.dpm-hero-icon{width:40px;height:40px;border-radius:12px;flex:none;display:grid;place-items:center;
+  color:var(--dpm-accent);background:color-mix(in srgb, var(--dpm-accent) 14%, transparent);
+  border:1px solid color-mix(in srgb, var(--dpm-accent) 28%, transparent)}
+.dpm-hero-icon svg{width:22px;height:22px;display:block}
+.dpm-hero-main{min-width:0;flex:1}
+.dpm-hero-title{font-size:16px;font-weight:650;line-height:22px;letter-spacing:-.01em}
+.dpm-hero-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.dpm-pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+  font-size:11px;line-height:16px;color:var(--dpm-muted);border:1px solid var(--dpm-stroke);
+  background:var(--dpm-surface-2)}
+.dpm-pill[data-on="1"]{color:var(--dpm-ok);border-color:color-mix(in srgb, var(--dpm-ok) 32%, transparent);
+  background:color-mix(in srgb, var(--dpm-ok) 10%, transparent)}
+.dpm-dot{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+
+.dpm-card{border:1px solid var(--dpm-stroke);border-radius:14px;background:var(--dpm-surface);overflow:hidden}
+.dpm-card-head{display:flex;align-items:center;gap:12px;padding:14px 16px}
+.dpm-card-icon{width:34px;height:34px;border-radius:10px;flex:none;display:grid;place-items:center;
+  color:var(--dpm-fg);background:var(--dpm-surface-2);border:1px solid var(--dpm-stroke-soft)}
+.dpm-card-icon[data-tone="brand"]{color:var(--dpm-accent);
+  background:color-mix(in srgb, var(--dpm-accent) 12%, transparent);
+  border-color:color-mix(in srgb, var(--dpm-accent) 26%, transparent)}
+.dpm-card-icon svg{width:17px;height:17px;display:block}
+.dpm-card-titles{flex:1;min-width:0}
+.dpm-card-title{font-size:13.5px;font-weight:600;line-height:19px}
+.dpm-card-desc{margin:3px 0 0;font-size:12px;line-height:17px;color:var(--dpm-muted)}
+.dpm-card-right{display:flex;align-items:center;gap:10px;flex:none}
+.dpm-status{font-size:11px;line-height:16px;padding:3px 9px;border-radius:999px;white-space:nowrap;
+  color:var(--dpm-muted);border:1px solid var(--dpm-stroke-soft);background:var(--dpm-surface-2)}
+.dpm-status[data-on="1"]{color:var(--dpm-ok);border-color:color-mix(in srgb, var(--dpm-ok) 32%, transparent);
+  background:color-mix(in srgb, var(--dpm-ok) 10%, transparent)}
+.dpm-status[data-err="1"]{color:var(--dpm-err);border-color:color-mix(in srgb, var(--dpm-err) 32%, transparent);
+  background:color-mix(in srgb, var(--dpm-err) 10%, transparent)}
+.dpm-card-content{border-top:1px solid var(--dpm-stroke-soft);padding:14px 16px 16px}
+.dpm-form{display:flex;flex-direction:column;gap:12px}
+.dpm-field{display:flex;flex-direction:column;gap:6px}
+.dpm-field-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.dpm-label{font-size:11.5px;line-height:16px;font-weight:500;color:var(--dpm-muted)}
+.dpm-input{box-sizing:border-box;height:30px;padding:0 10px;border-radius:8px;
+  border:1px solid var(--dpm-stroke);background:var(--dpm-surface-2);color:var(--dpm-fg);
+  font-family:inherit;font-size:12px;outline:none}
+.dpm-input{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.dpm-input:focus{border-color:var(--dpm-accent);
+  box-shadow:0 0 0 2px color-mix(in srgb, var(--dpm-accent) 24%, transparent)}
+.dpm-input[readonly]{opacity:.9;cursor:default}
+.dpm-code-wrap{border:1px solid var(--dpm-stroke);border-radius:10px;overflow:hidden;background:var(--dpm-surface-2)}
+.dpm-code-head{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  padding:7px 11px;border-bottom:1px solid var(--dpm-stroke-soft);font-size:11px;color:var(--dpm-muted)}
+.dpm-code{display:block;box-sizing:border-box;width:100%;min-height:92px;margin:0;padding:10px 12px;
+  border:none;background:transparent;color:var(--dpm-fg);font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+  font-size:11px;line-height:17px;resize:vertical;outline:none}
+.dpm-btn-sm{box-sizing:border-box;height:26px;padding:0 10px;border-radius:7px;cursor:pointer;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;font-family:inherit;font-size:11.5px;
+  line-height:18px;color:var(--dpm-fg);border:1px solid var(--dpm-stroke);background:var(--dpm-surface-2)}
+.dpm-btn-sm:hover{background:var(--dpm-hover);border-color:color-mix(in srgb, var(--dpm-fg) 22%, transparent)}
+.dpm-btn-sm svg{width:13px;height:13px;display:block}
+.dpm-btn-sm[data-accent="1"]{color:var(--dpm-accent);border-color:color-mix(in srgb, var(--dpm-accent) 30%, transparent);
+  background:color-mix(in srgb, var(--dpm-accent) 10%, transparent)}
+.dpm-alert{display:flex;align-items:center;gap:8px;padding:9px 12px;border-radius:10px;font-size:12px;
+  color:var(--dpm-err);border:1px solid color-mix(in srgb, var(--dpm-err) 32%, transparent);
+  background:color-mix(in srgb, var(--dpm-err) 10%, transparent)}
+.dpm-alert svg{width:15px;height:15px;flex:none}
+
+.dpm-history-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dpm-tool-list{display:flex;flex-direction:column;gap:7px}
+.dpm-tool-row{display:flex;align-items:baseline;gap:10px}
+.dpm-tool-desc{flex:1;min-width:0;font-size:11.5px;line-height:16px;color:var(--dpm-muted)}
+.dpm-chip{height:24px;padding:0 9px;border-radius:999px;cursor:pointer;font-family:inherit;font-size:11px;
+  line-height:16px;color:var(--dpm-muted);border:1px solid var(--dpm-stroke-soft);background:var(--dpm-surface-2)}
+.dpm-chip:hover{color:var(--dpm-fg)}
+.dpm-chip[aria-pressed="true"]{color:var(--dpm-accent);font-weight:550;
+  border-color:color-mix(in srgb, var(--dpm-accent) 32%, transparent);
+  background:color-mix(in srgb, var(--dpm-accent) 12%, transparent)}
+.dpm-logs{display:flex;flex-direction:column;gap:7px}
+.dpm-log{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;
+  padding:10px 12px;border-radius:10px;border:1px solid var(--dpm-stroke-soft);background:var(--dpm-surface-2);
+  cursor:pointer}
+.dpm-log:focus-visible{border-color:var(--dpm-accent);outline:none;
+  box-shadow:0 0 0 2px color-mix(in srgb, var(--dpm-accent) 24%, transparent)}
+.dpm-log-open{border-color:color-mix(in srgb, var(--dpm-accent) 30%, transparent)}
+.dpm-log-time{font-size:11px;line-height:16px;color:var(--dpm-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.dpm-log-main{min-width:0;display:flex;flex-direction:column;gap:3px}
+.dpm-log-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dpm-tool-tag{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:600;
+  color:var(--dpm-accent);background:color-mix(in srgb, var(--dpm-accent) 12%, transparent);
+  padding:2px 7px;border-radius:5px}
+.dpm-source-tag{font-size:10.5px;line-height:15px;color:var(--dpm-muted);
+  border:1px solid var(--dpm-stroke-soft);padding:1px 6px;border-radius:999px}
+.dpm-log-note{font-size:11.5px;line-height:16px;color:var(--dpm-fg);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dpm-log-meta{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;color:var(--dpm-muted)}
+.dpm-log-detail{display:flex;flex-direction:column;gap:4px;margin-top:7px;padding-top:8px;
+  border-top:1px dashed var(--dpm-stroke-soft)}
+.dpm-detail-row{display:flex;gap:8px;font-size:11.5px;line-height:16px}
+.dpm-detail-label{flex:none;color:var(--dpm-muted)}
+.dpm-detail-value{flex:1;min-width:0;word-break:break-all;color:var(--dpm-fg)}
+.dpm-result{font-size:10.5px;line-height:15px;padding:2px 8px;border-radius:999px;white-space:nowrap;
+  color:var(--dpm-ok);background:color-mix(in srgb, var(--dpm-ok) 12%, transparent)}
+.dpm-result[data-err="1"]{color:var(--dpm-err);background:color-mix(in srgb, var(--dpm-err) 12%, transparent)}
+.dpm-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:26px 12px;
+  color:var(--dpm-muted);font-size:12px}
+.dpm-empty svg{width:26px;height:26px;opacity:.55}
 `;
 
     function injectCss() {
-      if (document.getElementById('dpm-style')) return;
-      const tag = document.createElement('style');
-      tag.id = 'dpm-style';
+      // Always refresh the stylesheet: on plugin hot reload the <style> node
+      // survives while client.js re-runs, so returning early would leave the
+      // previous version's CSS in place.
+      let tag = document.getElementById('dpm-style');
+      if (!tag) {
+        tag = document.createElement('style');
+        tag.id = 'dpm-style';
+        document.head.appendChild(tag);
+      }
       tag.textContent = CSS;
-      document.head.appendChild(tag);
     }
 
     // ------------------------------------------------------------------
     // Static SVG icon markup (safe, static strings).
     // ------------------------------------------------------------------
-    const ICON_POWER =
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v9"/><path d="M6.5 6.5a8 8 0 1 0 11 0"/></svg>';
+    // Distinctive power-ring + lightning mark, shared with the plugin icon.
+    const ICON_BRAND =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 6.6a8 8 0 1 0 11.6 0"/><path d="M12 3v5"/><path d="M12.8 10.2 9.6 14.6h2.6l-.9 3.4 3.2-4.4h-2.6l.9-3.4Z" fill="currentColor" stroke="none"/></svg>';
+    const ICON_LOCAL =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/><path d="m12.6 8.6-2.3 3.5h2l-.6 3.3 2.4-3.5h-2l.5-3.3Z" fill="currentColor" stroke="none"/></svg>';
+    const ICON_EXTERNAL =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>';
+    const ICON_HISTORY =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 2.6-6.4"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/></svg>';
+    const ICON_COPY =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+    const ICON_SPARK =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v4M12 17v4M4.9 4.9l2.8 2.8M16.3 16.3l2.8 2.8M3 12h4M17 12h4M4.9 19.1l2.8-2.8M16.3 7.7l2.8-2.8"/><circle cx="12" cy="12" r="2.2"/></svg>';
+    const ICON_ALERT =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5h.01"/></svg>';
+    const ICON_TRASH =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M6 7l1 13h10l1-13M10 11v6M14 11v6"/></svg>';
     const ICON_RESTART =
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>';
     const ICON_REFRESH =
@@ -330,7 +587,7 @@ window.__ModuleLoader__.load({
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 
     function powerIconEl() {
-      return h('span', { className: 'dpm-btn-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_POWER } });
+      return h('span', { className: 'dpm-btn-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_BRAND } });
     }
 
     // ------------------------------------------------------------------
@@ -408,7 +665,7 @@ window.__ModuleLoader__.load({
       list.replaceChildren();
       list.appendChild(buildItem({ iconHtml: ICON_REFRESH, label: t('refresh'), sub: t('refreshDesc'), onClick: () => { closeMenu(); window.location.reload(); } }));
       list.appendChild(buildItem({ iconHtml: ICON_RESTART, label: t('restart'), sub: td('restartDesc'), onClick: () => openConfirmModal('restart') }));
-      list.appendChild(buildItem({ iconHtml: ICON_POWER, label: t('shutdown'), sub: td('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
+      list.appendChild(buildItem({ iconHtml: ICON_BRAND, label: t('shutdown'), sub: td('shutdownDesc'), danger: true, onClick: () => openConfirmModal('shutdown') }));
     }
 
     // Second-step confirmation: a centered modal dialog portaled to <body>.
@@ -732,9 +989,359 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------
     // Boot
     // ------------------------------------------------------------------
+    // ------------------------------------------------------------------
+    // Settings section: MCP mode, workspace scope, external HTTP config & history
+    // ------------------------------------------------------------------
+    const EMPTY_ITEMS = [];
+    const TOOL_CHOICES = ['power_restart', 'power_shutdown', 'power_reload_page'];
+    const TOOL_INFO = [
+      { name: 'power_restart', descKey: 'toolRestartDesc' },
+      { name: 'power_shutdown', descKey: 'toolShutdownDesc' },
+      { name: 'power_reload_page', descKey: 'toolReloadDesc' },
+    ];
+
+    function Switch({ checked, disabled, onChange, ariaLabel }) {
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dpm-switch',
+          role: 'switch',
+          'aria-checked': checked ? 'true' : 'false',
+          'aria-label': ariaLabel,
+          disabled: Boolean(disabled),
+          onClick: () => onChange(!checked),
+        },
+        h('span', { className: 'dpm-switch-thumb' }),
+      );
+    }
+
+    function sourceLabel(source) {
+      if (source === 'dsh-agent') return t('sourceAgent');
+      if (source === 'external-mcp') return t('sourceExternal');
+      return t('sourceUi');
+    }
+
+    function McpSettingsSection(props) {
+      useLang();
+      const cfg = useSignal(subscribe, () => state.config);
+      const mcpStatus = useSignal(subscribe, () => state.mcpStatus);
+      const history = useSignal(subscribe, () => state.history);
+      const [portDraft, setPortDraft] = React.useState('');
+      const [filter, setFilter] = React.useState('all');
+      const [openLog, setOpenLog] = React.useState(null);
+      const [copied, setCopied] = React.useState(false);
+      const [error, setError] = React.useState('');
+      const [busy, setBusy] = React.useState(false);
+
+      const mcp = cfg?.mcp || {
+        enabled: true,
+        port: 48291,
+        token: '',
+        bindings: { global: false, workspaces: [] },
+      };
+      const bindings = mcp.bindings || { global: false, workspaces: [] };
+      React.useEffect(() => {
+        setPortDraft(String(mcp.port || 48291));
+      }, [mcp.port]);
+      React.useEffect(() => {
+        void refreshHistory();
+      }, []);
+
+      const run = async fn => {
+        setError('');
+        setBusy(true);
+        try {
+          await fn();
+          await refreshState();
+          await refreshHistory();
+        } catch (e) {
+          setError(t('saveError') + (e instanceof Error ? e.message : String(e)));
+        } finally {
+          setBusy(false);
+        }
+      };
+      const save = next => run(() => API.putConfig({ ...(cfg || {}), mcp: next }));
+      const patch = fields => save({ ...mcp, ...fields });
+      const bind = payload => run(() => API.postBinding(payload));
+
+      const commitPort = () => {
+        const port = Number(portDraft);
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+          setError(t('saveError') + 'port must be 1024–65535');
+          setPortDraft(String(mcp.port || 48291));
+          return;
+        }
+        if (port !== mcp.port) void patch({ port });
+      };
+
+      const regenerateToken = () => {
+        const bytes = new Uint8Array(24);
+        if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+        else for (let i = 0; i < bytes.length; ++i) bytes[i] = Math.floor(Math.random() * 256);
+        const token = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+        void patch({ token });
+      };
+
+      const url = mcpStatus?.url || `http://127.0.0.1:${mcp.port || 48291}/mcp`;
+      const configJson = JSON.stringify(
+        {
+          mcpServers: {
+            'dsh-power-menu': {
+              url,
+              headers: { Authorization: `Bearer ${mcp.token || '<token>'}` },
+            },
+          },
+        },
+        null,
+        2,
+      );
+      const copyConfig = async () => {
+        try {
+          await navigator.clipboard.writeText(configJson);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1800);
+        } catch {
+          /* clipboard unavailable */
+        }
+      };
+
+      const dshRow = mcpStatus?.dshRow;
+      const rowStatus = dshRow
+        ? dshRow.state === 'failed'
+          ? t('dshRowFailed')
+          : dshRow.enabled
+            ? t('dshRowOn')
+            : t('dshRowOff')
+        : '';
+      const rows = Array.isArray(history) ? history.filter(r => filter === 'all' || r.tool === filter) : [];
+
+      return h(
+        'div',
+        { className: 'dpm-mcp' },
+        // Hero
+        h(
+          'div',
+          { className: 'dpm-hero' },
+          h('span', { className: 'dpm-hero-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_BRAND } }),
+          h(
+            'div',
+            { className: 'dpm-hero-main' },
+            h('div', { className: 'dpm-hero-title' }, t('mcpSectionTitle')),
+            h(
+              'div',
+              { className: 'dpm-hero-pills' },
+              h('span', { className: 'dpm-pill', 'data-on': mcp.enabled && mcpStatus?.listening ? '1' : '0' },
+                h('span', { className: 'dpm-dot' }),
+                mcpStatus?.error ? t('mcpError') + mcpStatus.error : mcp.enabled && mcpStatus?.listening ? t('mcpRunning') : t('mcpStopped'), ' · ', url),
+              h('span', { className: 'dpm-pill', 'data-on': dshRow?.state === 'on' ? '1' : '0' },
+                h('span', { className: 'dpm-dot' }), t('dshTitle'), ' · ', rowStatus || t('bindingNone')),
+            ),
+          ),
+        ),
+        error ? h('div', { className: 'dpm-alert' }, h('span', { dangerouslySetInnerHTML: { __html: ICON_ALERT } }), error) : null,
+
+        // Master switch
+        h(
+          'div',
+          { className: 'dpm-card' },
+          h(
+            'div',
+            { className: 'dpm-card-head' },
+            h('span', { className: 'dpm-card-icon', 'data-tone': 'brand', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_BRAND } }),
+            h('div', { className: 'dpm-card-titles' },
+              h('div', { className: 'dpm-card-title' }, t('masterTitle'))),
+            h('div', { className: 'dpm-card-right' },
+              h('span', {
+                className: 'dpm-status',
+                'data-on': mcp.enabled && mcpStatus?.listening ? '1' : '0',
+                'data-err': mcpStatus?.error ? '1' : '0',
+              }, mcpStatus?.error ? t('mcpError') + mcpStatus.error : mcp.enabled && mcpStatus?.listening ? t('mcpRunning') : t('mcpStopped')),
+              h(Switch, { checked: mcp.enabled, disabled: busy, onChange: enabled => patch({ enabled }), ariaLabel: t('masterTitle') })),
+          ),
+          mcp.enabled
+            ? h('div', { className: 'dpm-card-content' },
+                h('div', { className: 'dpm-field' },
+                  h('span', { className: 'dpm-label' }, t('toolsLabel')),
+                  h('div', { className: 'dpm-tool-list' },
+                    TOOL_INFO.map(({ name, descKey }) =>
+                      h('div', { key: name, className: 'dpm-tool-row' },
+                        h('span', { className: 'dpm-tool-tag' }, name),
+                        h('span', { className: 'dpm-tool-desc' }, t(descKey)))))))
+            : null,
+        ),
+
+        // MCP connections & config (local binding + external access in one card)
+        h(
+          'div',
+          { className: 'dpm-card' },
+          h(
+            'div',
+            { className: 'dpm-card-head' },
+            h('span', { className: 'dpm-card-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_LOCAL } }),
+            h('div', { className: 'dpm-card-titles' },
+              h('div', { className: 'dpm-card-title' }, t('connTitle'))),
+            h('div', { className: 'dpm-card-right' },
+              h('span', { className: 'dpm-status', 'data-on': dshRow?.state === 'on' ? '1' : '0' }, rowStatus || t('bindingNone'))),
+          ),
+          mcp.enabled
+            ? h(
+                'div',
+                { className: 'dpm-card-content' },
+                h('div', { className: 'dpm-form' },
+                  h('div', { className: 'dpm-field' },
+                    h('span', { className: 'dpm-label' }, t('dshTitle')),
+                    h('div', { className: 'dpm-field-row' },
+                      h('span', { className: 'dpm-status', 'data-on': bindings.global ? '1' : '0' },
+                        bindings.global ? t('bindingGlobal') : t('bindingNone')),
+                      h('button', {
+                        type: 'button', className: 'dpm-btn-sm', 'data-accent': bindings.global ? '0' : '1', disabled: busy,
+                        onClick: () => void bind(bindings.global
+                          ? { action: 'remove', scope: 'global' }
+                          : { action: 'add', scope: 'global' }),
+                      }, h('span', { dangerouslySetInnerHTML: { __html: ICON_SPARK } }),
+                        bindings.global ? t('removeBinding') : t('addBinding')),
+                    ),
+                  ),
+                  h('div', { className: 'dpm-field' },
+                    h('span', { className: 'dpm-label' }, t('tokenLabel')),
+                    h('div', { className: 'dpm-field-row' },
+                      h('input', { className: 'dpm-input', readOnly: true, value: mcp.token || '', style: { flex: '1 1 240px', minWidth: '0' } }),
+                      h('button', {
+                        type: 'button', className: 'dpm-btn-sm', onClick: regenerateToken,
+                        'aria-label': t('regenerateToken'), title: t('regenerateToken'),
+                      }, h('span', { dangerouslySetInnerHTML: { __html: ICON_SPARK } }), t('regenerateToken')),
+                    ),
+                  ),
+                  h('div', { className: 'dpm-field' },
+                    h('div', { className: 'dpm-field-row' },
+                      h('span', { className: 'dpm-label' }, t('portLabel')),
+                      h('input', {
+                        className: 'dpm-input', type: 'number', min: '1024', max: '65535',
+                        value: portDraft, style: { width: '84px' },
+                        onChange: e => setPortDraft(e.target.value), onBlur: commitPort,
+                        onKeyDown: e => { if (e.key === 'Enter') commitPort(); },
+                      }),
+                    ),
+                  ),
+                  h('div', { className: 'dpm-field' },
+                    h('span', { className: 'dpm-label' }, t('configLabel')),
+                    h('div', { className: 'dpm-code-wrap' },
+                      h('div', { className: 'dpm-code-head' },
+                        h('span', null, 'MCP JSON'),
+                        h('button', {
+                          type: 'button', className: 'dpm-btn-sm', 'data-accent': copied ? '1' : '0', onClick: copyConfig,
+                        }, h('span', { dangerouslySetInnerHTML: { __html: ICON_COPY } }), copied ? t('copied') : t('copy'))),
+                      h('textarea', { className: 'dpm-code', readOnly: true, value: configJson, spellCheck: false }),
+                    ),
+                  ),
+                ),
+              )
+            : null,
+        ),
+
+        // Call history card
+        h(
+          'div',
+          { className: 'dpm-card' },
+          h(
+            'div',
+            { className: 'dpm-card-head' },
+            h('span', { className: 'dpm-card-icon', 'aria-hidden': 'true', dangerouslySetInnerHTML: { __html: ICON_HISTORY } }),
+            h('div', { className: 'dpm-card-titles' },
+              h('div', { className: 'dpm-card-title' }, t('historyTitle')),
+              h('p', { className: 'dpm-card-desc' }, rows.length + ' ' + t('historyCount'))),
+            h('div', { className: 'dpm-card-right' },
+              h('button', {
+                type: 'button', className: 'dpm-btn-sm', title: t('historyClear'), 'aria-label': t('historyClear'),
+                onClick: async () => {
+                  try {
+                    await API.clearHistory();
+                    await refreshHistory();
+                  } catch (e) { setError(t('saveError') + (e instanceof Error ? e.message : String(e))); }
+                },
+                dangerouslySetInnerHTML: { __html: ICON_TRASH },
+              })),
+          ),
+          h(
+            'div',
+            { className: 'dpm-card-content' },
+            h('div', { className: 'dpm-history-tools', style: { marginBottom: '12px' } },
+              [{ value: 'all', label: t('filterAll') }, ...TOOL_CHOICES.map(name => ({ value: name, label: name }))].map(item =>
+                h('button', {
+                  key: item.value, type: 'button', className: 'dpm-chip',
+                  'aria-pressed': filter === item.value ? 'true' : 'false',
+                  onClick: () => setFilter(item.value),
+                }, item.label),
+              ),
+            ),
+            rows.length === 0
+              ? h('div', { className: 'dpm-empty' },
+                  h('span', { dangerouslySetInnerHTML: { __html: ICON_HISTORY } }), t('historyEmpty'))
+              : h('div', { className: 'dpm-logs' },
+                  rows.map((r, i) => {
+                    const result = String(r.result || 'ok');
+                    const ok = !/err|fail|失败/i.test(result);
+                    const logKey = `${r.ts}-${i}`;
+                    const open = openLog === logKey;
+                    const detail = (label, value) => h('div', { className: 'dpm-detail-row' },
+                      h('span', { className: 'dpm-detail-label' }, label),
+                      h('span', { className: 'dpm-detail-value' }, value));
+                    return h('div', {
+                      className: 'dpm-log' + (open ? ' dpm-log-open' : ''),
+                      key: logKey,
+                      role: 'button', tabIndex: 0,
+                      'aria-expanded': open ? 'true' : 'false',
+                      onClick: () => setOpenLog(open ? null : logKey),
+                      onKeyDown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpenLog(open ? null : logKey); } },
+                    },
+                      h('span', { className: 'dpm-log-time', title: String(r.ts || '') }, String(r.ts || '').replace('T', ' ').slice(5, 19)),
+                      h('div', { className: 'dpm-log-main' },
+                        h('div', { className: 'dpm-log-top' },
+                          h('span', { className: 'dpm-tool-tag' }, String(r.tool || '')),
+                          h('span', { className: 'dpm-source-tag' }, sourceLabel(r.source)),
+                          h('span', { className: 'dpm-log-meta', title: String(r.sessionId || '') }, r.sessionId ? String(r.sessionId).slice(0, 8) : ''),
+                        ),
+                        h('div', { className: 'dpm-log-note', title: String(r.note || '') }, String(r.note || '—')),
+                        open ? h('div', { className: 'dpm-log-detail' },
+                          detail(t('historyTime'), String(r.ts || '—')),
+                          r.sessionId ? detail('Session', String(r.sessionId)) : null,
+                          detail(t('historyNote'), String(r.note || '—')),
+                          detail(t('historyResult'), result),
+                        ) : null,
+                      ),
+                      h('span', { className: 'dpm-result', 'data-err': ok ? '0' : '1' }, ok ? 'OK' : result),
+                    );
+                  }),
+                ),
+          ),
+        ),
+      );
+    }
+
+    // Reload the page when an external MCP client calls power_reload_page.
+    // Host increments reloadNonce on the shared /state endpoint.
+    let lastReloadNonce = 0;
+    const reloadTimer = setInterval(() => {
+      void API.getState()
+        .then(data => {
+          if (typeof data.reloadNonce === 'number') {
+            if (lastReloadNonce === 0) lastReloadNonce = data.reloadNonce;
+            else if (data.reloadNonce !== lastReloadNonce) {
+              window.location.reload();
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    if (typeof reloadTimer === 'object' && reloadTimer && typeof reloadTimer.unref === 'function') {
+      reloadTimer.unref();
+    }
+
     injectCss();
     watchLang();
     void refreshState();
+    void refreshHistory();
 
     return {
       inject: ['slots'],
@@ -742,6 +1349,12 @@ window.__ModuleLoader__.load({
         void refreshState();
         const disposeAction = ctx.slots.inject('settings.action', () =>
           ctx.slots.register({ name: 'settings.action', id: 'dsh-power-menu', order: 1 }, PowerActionButton),
+        );
+        const disposeSection = ctx.slots.inject('settings.section', () =>
+          ctx.slots.register(
+            { name: 'settings.section', id: 'dsh-power-menu-mcp', order: 60, label: () => t('mcpSlotLabel') },
+            McpSettingsSection,
+          ),
         );
 
         // The on/off row used to live permanently in General. It now follows
@@ -805,6 +1418,7 @@ window.__ModuleLoader__.load({
           disposeExtFiber?.();
           unmountGeneralRow();
           if (typeof disposeAction === 'function') disposeAction();
+          if (typeof disposeSection === 'function') disposeSection();
         };
       },
     };

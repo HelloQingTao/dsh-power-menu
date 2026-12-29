@@ -91,10 +91,30 @@ function fakeController(platform = 'web') {
 }
 
 test('normalizeConfig defaults showPowerButton to true and coerces junk', () => {
-  assert.deepEqual(normalizeConfig(null), { showPowerButton: true });
-  assert.deepEqual(normalizeConfig({}), { showPowerButton: true });
-  assert.deepEqual(normalizeConfig({ showPowerButton: false }), { showPowerButton: false });
-  assert.deepEqual(normalizeConfig({ showPowerButton: 'no' }), { showPowerButton: true });
+  assert.deepEqual(normalizeConfig(null), {
+    showPowerButton: true,
+    mcp: {
+      enabled: true,
+      port: 48291,
+      token: '',
+      bindings: { global: false, workspaces: [] },
+    },
+  });
+  assert.equal(normalizeConfig({}).showPowerButton, true);
+  assert.equal(normalizeConfig({ showPowerButton: false }).showPowerButton, false);
+  assert.equal(normalizeConfig({ showPowerButton: 'no' }).showPowerButton, true);
+  assert.equal(normalizeConfig({}).mcp.port, 48291);
+  assert.equal(normalizeConfig({ mcp: { enabled: false, port: 49999, token: '0123456789abcdef' } }).mcp.enabled, false);
+  assert.equal(normalizeConfig({ mcp: { port: 49999, token: '0123456789abcdef' } }).mcp.port, 49999);
+  assert.equal(normalizeConfig({ mcp: { token: 'short' } }).mcp.token, '');
+  // Legacy local/external split migrates to the single HTTP MCP master switch.
+  assert.equal(normalizeConfig({ mcp: { local: { enabled: false }, external: { enabled: true } } }).mcp.enabled, false);
+  assert.equal(normalizeConfig({ mcp: { local: { enabled: true }, external: { enabled: true, port: 48888 } } }).mcp.port, 48888);
+  assert.equal(normalizeConfig({ mcp: { local: { enabled: true }, external: { token: '0123456789abcdef' } } }).mcp.token, '0123456789abcdef');
+  assert.deepEqual(normalizeConfig({ mcp: { bindings: { global: true, workspaces: [{ id: 'ws-1', title: 'A', path: '/a' }, { id: 'ws-1' }] } } }).mcp.bindings, {
+    global: true,
+    workspaces: [{ id: 'ws-1', title: 'A', path: '/a' }],
+  });
 });
 
 test('ConfigStore: missing file reads as default, write round-trips atomically', async () => {

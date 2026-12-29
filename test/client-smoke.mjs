@@ -74,6 +74,8 @@ const sandbox = {
   console,
   setTimeout,
   clearTimeout,
+  setInterval,
+  clearInterval,
   Math,
   JSON,
   Date,
@@ -112,5 +114,7 @@ assert.ok(byName['settings.action'], 'missing settings.action registration');
 assert.equal(byName['settings.action'].order, 1);
 assert.ok(byName['settings.general.item'], 'missing settings.general.item registration');
 assert.equal(byName['settings.general.item'].order, 5);
+assert.ok(byName['settings.section'], 'missing settings.section registration');
+assert.equal(byName['settings.section'].order, 60);
 
-console.log('PASS client-smoke: module loads + registers settings.action(1) & settings.general.item(5)');
+console.log('PASS client-smoke: module loads + registers settings.action(1), settings.general.item(5), settings.section(60)');
